@@ -13,6 +13,10 @@ permissions:
     contents: read
     pull-requests: write
 
+concurrency:
+    group: ${{ github.workflow }}-${{ github.event.number || github.sha }}
+    cancel-in-progress: ${{ github.event_name != 'push' }}
+
 jobs:
     publish:
         runs-on: ubuntu-latest
