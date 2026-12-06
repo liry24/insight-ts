@@ -1,79 +1,114 @@
-import { InsightError, ProviderError } from './errors.ts'
-import {
-    decodeContinuation,
-    encodeContinuation,
-    invalidContinuation,
-    type Continuation,
-} from './pagination.ts'
+import { InsightError, invalidConfiguration, invalidQuery } from './errors.ts'
+import { compileEvents, deliverEvent, type EventValidator } from './events.ts'
+import { cursorBinding, decodeCursor, encodeCursor, invalidCursor } from './pagination.ts'
+import { mergeQuality } from './quality.ts'
+import { isRecord } from './shared.ts'
 import type {
+    AdapterExecute,
     AdapterExecutionResult,
     AdapterRequest,
     CapabilityAdapterDefinition,
     CapabilityContract,
     CapabilityExecutionResult,
     CreateInsightOptions,
-    EventDefinitions,
+    Event,
     EventDestination,
-    EventProperty,
-    HistoryRuntime,
     InsightClient,
     InsightCursor,
     InstrumentationSpan,
     ProviderDefinition,
     QueryExecutionOptions,
-    QueryQuality,
     QueryResult,
     RuntimeAdapter,
 } from './types.ts'
 
 const concurrency = 8
 const defaultScope = 'default'
-const reservedCapabilityNames = new Set(['history', 'next', 'scope', 'then', 'track'])
-const noopSpan: InstrumentationSpan = {
-    recordException() {},
-    setAttribute() {},
+const reservedCapabilityNames = new Set(['history', 'scope', 'then', 'track'])
+const identifier = /^[a-z][A-Za-z0-9]*$/
+const noopSpan: InstrumentationSpan = { recordException() {}, setAttribute() {} }
+
+type NativeResult = AdapterExecutionResult<unknown, object>
+
+interface ScheduledAdapter extends RuntimeAdapter {
+    live: AdapterExecute
+    run: AdapterExecute
 }
 
 interface RuntimeCapability {
-    adapters: RuntimeAdapter[]
+    adapters: ScheduledAdapter[]
     contract: CapabilityContract
+    definitions: CapabilityAdapterDefinition[]
     name: string
     scope: string
 }
 
 interface RuntimeScope {
-    adapters: RuntimeAdapter[]
+    adapters: ScheduledAdapter[]
     capabilities: Map<string, RuntimeCapability>
     destinations: readonly EventDestination[]
     name: string
 }
 
-interface PreparedAdapterRequest extends AdapterRequest {
-    dedupeKey: string
+interface Plan {
+    execute: AdapterExecute
+    key: string
+    query: unknown
+    source: ScheduledAdapter
 }
 
-type NativeResult = AdapterExecutionResult<unknown, object>
-
-interface ScheduledCaller {
+interface Caller {
     aborted: () => void
     reject: (reason?: unknown) => void
     resolve: (value: NativeResult) => void
     signal?: AbortSignal
 }
 
-interface ScheduledExecution {
-    callers: Set<ScheduledCaller>
-    controller: AbortController
-    request: PreparedAdapterRequest
-    requestCount: number
+interface Execution {
+    callers: Set<Caller>
+    controller?: AbortController
+    count: number
+    plan: Plan
+}
+
+/** Validates and delivers events for one Scope; the browser relay uses it in two phases. */
+export interface TrackPipeline {
+    deliver(event: Event): Promise<void>
+    prepare(
+        name: string,
+        properties: unknown,
+        origin: Event['origin'],
+        context?: Event['context'],
+    ): Promise<Event>
+}
+
+const pipelines = new WeakMap<object, TrackPipeline>()
+
+export const trackPipeline = (client: object): TrackPipeline | undefined => pipelines.get(client)
+
+const createPlan = (source: ScheduledAdapter, query: unknown, mode: 'live' | 'run'): Plan => {
+    const key = source.definition.contract.key(query)
+    if (typeof key !== 'string') {
+        throw invalidQuery(`Adapter "${source.id}" returned a non-string query key`)
+    }
+    return {
+        execute: source[mode],
+        key: `${source.scope}\0${source.id}\0${mode}\0${key}`,
+        query,
+        source,
+    }
 }
 
 export const createInsight = <const TOptions extends CreateInsightOptions>(
     options: TOptions,
 ): InsightClient<TOptions> => {
     const now = options.now ?? (() => new Date())
-    const eventValidators = compileEvents(options.events)
+    const validators = compileEvents(options.events)
     const scopes = runtimeScopes(options)
+    const adapters = [...scopes.values()].flatMap((scope) => scope.adapters)
+    const adapterLookup = new Map<RuntimeAdapter, ScheduledAdapter>(
+        adapters.map((adapter) => [adapter, adapter]),
+    )
 
     const instrument = <T>(
         name: string,
@@ -84,467 +119,382 @@ export const createInsight = <const TOptions extends CreateInsightOptions>(
             ? Promise.resolve(options.instrumentation.run(name, attributes, operation))
             : operation(noopSpan)
 
-    const scheduled = new Map<string, ScheduledExecution>()
-    const pending: ScheduledExecution[] = []
+    const executions = new Map<string, Execution>()
+    const pending: Execution[] = []
+    let pendingHead = 0
     let active = 0
     let flushQueued = false
 
-    const finishScheduled = (
-        execution: ScheduledExecution,
+    const finish = (
+        execution: Execution,
         result: { reason: unknown } | { value: NativeResult },
     ) => {
-        if (scheduled.get(execution.request.dedupeKey) === execution) {
-            scheduled.delete(execution.request.dedupeKey)
-        }
-        const callers = Array.from(execution.callers)
-        const values =
-            'value' in result
-                ? callers.map((_, index) =>
-                      index === 0 ? result.value : structuredClone(result.value),
-                  )
-                : []
-        for (const [index, caller] of callers.entries()) {
-            execution.callers.delete(caller)
+        if (executions.get(execution.plan.key) === execution) executions.delete(execution.plan.key)
+        if (execution.callers.size === 1) {
+            const [caller] = execution.callers
+            execution.callers.clear()
+            if (!caller) return
             caller.signal?.removeEventListener('abort', caller.aborted)
-            if ('value' in result) caller.resolve(values[index]!)
-            else caller.reject(result.reason)
+            if ('reason' in result) caller.reject(result.reason)
+            else caller.resolve(result.value)
+            return
+        }
+        const callers = [...execution.callers]
+        execution.callers.clear()
+        for (let index = 0; index < callers.length; index += 1) {
+            const caller = callers[index]!
+            caller.signal?.removeEventListener('abort', caller.aborted)
+            if ('reason' in result) caller.reject(result.reason)
+            else caller.resolve(index === 0 ? result.value : structuredClone(result.value))
         }
     }
 
-    const runScheduled = async (execution: ScheduledExecution, flushSize: number) => {
-        const { query, source } = execution.request
+    const start = async (execution: Execution, flushSize: number) => {
+        const { query, source } = execution.plan
         try {
             const value = await instrument(
                 'insight.provider.execute',
                 {
                     'insight.provider': source.provider.id,
-                    'insight.request.count': execution.requestCount,
-                    'insight.scheduler.deduplicated.count': execution.requestCount - 1,
                     'insight.scheduler.flush.size': flushSize,
                 },
                 async (span) => {
                     try {
-                        return validateExecutionResult(
-                            await source.definition.execute(query, {
+                        return executionResult(
+                            await execution.plan.execute(query, {
                                 adapter: source.id,
+                                now,
                                 provider: source.provider.id,
                                 scope: source.scope,
-                                signal: execution.controller.signal,
+                                ...(execution.controller
+                                    ? { signal: execution.controller.signal }
+                                    : {}),
                             }),
                         )
                     } finally {
-                        span.setAttribute('insight.request.count', execution.requestCount)
+                        span.setAttribute('insight.request.count', execution.count)
                         span.setAttribute(
                             'insight.scheduler.deduplicated.count',
-                            execution.requestCount - 1,
+                            execution.count - 1,
                         )
                     }
                 },
             )
-            finishScheduled(execution, { value })
+            finish(execution, { value })
         } catch (reason) {
-            finishScheduled(execution, { reason })
+            finish(execution, { reason })
         } finally {
             active -= 1
-            flushScheduled()
+            flush()
         }
     }
 
-    const flushScheduled = () => {
+    const flush = () => {
         flushQueued = false
-        const ready: ScheduledExecution[] = []
-        while (ready.length < concurrency - active) {
-            const execution = pending.shift()
-            if (!execution) break
-            if (execution.callers.size === 0) continue
-            ready.push(execution)
+        const ready: Execution[] = []
+        while (pendingHead < pending.length && ready.length < concurrency - active) {
+            const execution = pending[pendingHead++]!
+            if (execution.callers.size > 0) ready.push(execution)
+        }
+        if (pendingHead === pending.length) {
+            pending.length = 0
+            pendingHead = 0
         }
         active += ready.length
-        for (const execution of ready) void runScheduled(execution, ready.length)
+        for (let index = 0; index < ready.length; index += 1)
+            void start(ready[index]!, ready.length)
     }
 
-    const scheduleNative = (
-        request: PreparedAdapterRequest,
-        signal?: AbortSignal,
-    ): Promise<NativeResult> => {
+    const schedule = (plan: Plan, signal?: AbortSignal): Promise<NativeResult> => {
         signal?.throwIfAborted()
-        let execution = scheduled.get(request.dedupeKey)
+        let execution = executions.get(plan.key)
         if (!execution) {
             execution = {
                 callers: new Set(),
-                controller: new AbortController(),
-                request,
-                requestCount: 0,
+                ...(signal ? { controller: new AbortController() } : {}),
+                count: 0,
+                plan,
             }
-            scheduled.set(request.dedupeKey, execution)
+            executions.set(plan.key, execution)
             pending.push(execution)
             if (!flushQueued) {
                 flushQueued = true
-                queueMicrotask(flushScheduled)
+                queueMicrotask(flush)
             }
         }
-        execution.requestCount += 1
+        execution.count += 1
         const shared = execution
         return new Promise((resolve, reject) => {
-            let caller!: ScheduledCaller
-            const aborted = () => {
-                if (!shared.callers.delete(caller)) return
-                signal?.removeEventListener('abort', aborted)
-                reject(signal?.reason)
-                if (shared.callers.size === 0) {
-                    if (scheduled.get(request.dedupeKey) === shared) {
-                        scheduled.delete(request.dedupeKey)
-                    }
-                    shared.controller.abort(signal?.reason)
-                }
-            }
-            caller = {
-                aborted,
+            const caller: Caller = {
+                aborted: () => {
+                    if (!shared.callers.delete(caller)) return
+                    reject(signal?.reason)
+                    if (shared.callers.size > 0) return
+                    if (executions.get(plan.key) === shared) executions.delete(plan.key)
+                    shared.controller?.abort(signal?.reason)
+                },
                 reject,
                 resolve,
                 ...(signal ? { signal } : {}),
             }
             shared.callers.add(caller)
-            signal?.addEventListener('abort', aborted, { once: true })
+            signal?.addEventListener('abort', caller.aborted, { once: true })
         })
     }
 
-    const prepareAdapters = (requests: readonly AdapterRequest[]) => {
-        const keys: string[] = []
-        const unique = new Map<string, PreparedAdapterRequest>()
-        for (const request of requests) {
-            const query = request.query
-            const adapterKey = request.source.definition.key(query)
-            if (typeof adapterKey !== 'string') invalidAdapterKey(request.source.id)
-            const dedupeKey = `${request.source.scope}\0${request.source.id}\0${adapterKey}`
-            keys.push(dedupeKey)
-            unique.set(dedupeKey, { dedupeKey, query, source: request.source })
-        }
-        return { keys, unique: [...unique.values()] }
+    const history = options.history?.attach({
+        adapters,
+        execute: (requests: readonly AdapterRequest[], execution: QueryExecutionOptions = {}) => {
+            execution.signal?.throwIfAborted()
+            return Promise.all(
+                requests.map(({ query, source }) => {
+                    // History may run only the adapters Core gave it.
+                    const adapter = adapterLookup.get(source)
+                    if (!adapter) throw invalidConfiguration('History requested an unknown adapter')
+                    return schedule(createPlan(adapter, query, 'live'), execution.signal)
+                }),
+            )
+        },
+        ...(options.instrumentation ? { instrumentation: options.instrumentation } : {}),
+        now,
+    })
+    if (history) {
+        for (const adapter of adapters) adapter.run = history.wrap(adapter) ?? adapter.live
     }
 
-    const executeNative = (
-        requests: readonly PreparedAdapterRequest[],
-        execution: QueryExecutionOptions = {},
-    ): Promise<readonly NativeResult[]> => {
-        execution.signal?.throwIfAborted()
-        return Promise.all(requests.map((request) => scheduleNative(request, execution.signal)))
-    }
-
-    const executeAdapterRaw = async (
-        requests: readonly AdapterRequest[],
-        execution?: QueryExecutionOptions,
-    ): Promise<readonly AdapterExecutionResult<unknown, object>[]> => {
-        const prepared = prepareAdapters(requests)
-        const values = await executeNative(prepared.unique, execution)
-        const results = new Map(
-            prepared.unique.map(({ dedupeKey }, index) => [dedupeKey, values[index]!] as const),
-        )
-        return prepared.keys.map((key) => results.get(key)!)
-    }
-
-    let history: HistoryRuntime | undefined
-    if (options.history) {
-        history = options.history.attach({
-            execute: executeAdapterRaw,
-            ...(options.instrumentation ? { instrumentation: options.instrumentation } : {}),
-            now,
-            sources: [...scopes.values()].flatMap(({ adapters }) => adapters),
-        })
-    }
-
-    const executePlans = async (
-        requests: readonly PreparedAdapterRequest[],
-        execution: QueryExecutionOptions,
-    ): Promise<readonly AdapterExecutionResult<unknown, object>[]> => {
-        const direct: PreparedAdapterRequest[] = []
-        const managed: PreparedAdapterRequest[] = []
-        for (const request of requests) {
-            const partition = history?.handles(request.source, request.query) ? managed : direct
-            partition.push(request)
-        }
-        const directExecution = executeNative(direct, execution)
-        const managedExecution = Promise.all(
-            managed.map(async (request) => {
-                const value = await history!.query(
-                    request.source,
-                    request.query,
-                    async () => {
-                        const [result] = await executeNative([request], execution)
-                        return result!
-                    },
-                    execution,
-                )
-                return [request.dedupeKey, value] as const
-            }),
-        )
-        const [directResults, managedResults] = await Promise.all([
-            directExecution,
-            managedExecution,
-        ])
-        const resultByKey = new Map([
-            ...direct.map(({ dedupeKey }, index) => [dedupeKey, directResults[index]!] as const),
-            ...managedResults,
-        ])
-        return requests.map(({ dedupeKey }) => resultByKey.get(dedupeKey)!)
-    }
-
-    const executeCapability = async (
+    const query = async (
         capability: RuntimeCapability,
         input: unknown,
         execution: QueryExecutionOptions,
-        continuation?: Continuation,
     ): Promise<QueryResult<Record<PropertyKey, unknown>, object>> => {
-        const { adapters, contract, name, scope } = capability
-        const normalized = contract.normalize(
-            input,
-            adapters.map(({ definition }) => definition),
-        )
+        const { adapters: sources, contract, definitions, name, scope } = capability
+        if (!isRecord(input)) throw invalidQuery(`${name} query must be an object`)
+        let cursor: unknown
+        let canonical: Record<string, unknown>
+        if (Object.hasOwn(input, 'cursor')) {
+            ;({ cursor, ...canonical } = input)
+        } else {
+            canonical = input
+        }
+        const normalized = contract.normalize(canonical, definitions)
         const queryKey = contract.key(normalized)
         if (typeof queryKey !== 'string') {
-            throw new InsightError(
-                'INVALID_QUERY',
-                `Capability "${name}" returned a non-string query key`,
-            )
+            throw invalidQuery(`Capability "${name}" returned a non-string query key`)
         }
-        if (continuation && continuation.queryKey !== queryKey) throw invalidContinuation()
+        const continuation = cursor === undefined ? undefined : decodeCursor(cursor)
         if (continuation && !contract.continue) {
             throw new InsightError(
                 'UNSUPPORTED_OPERATION',
                 `Capability "${name}" does not support pagination`,
             )
         }
-        const query = continuation
+        const current = continuation
             ? contract.continue!(normalized, continuation.nativeCursor)
             : normalized
-        const plans = adapters.flatMap((source) => {
-            const plan = contract.plan(query, source.definition)
-            if (plan === undefined) return []
-            const adapterKey = source.definition.key(plan)
-            if (typeof adapterKey !== 'string') invalidAdapterKey(source.id)
-            return [
-                {
-                    dedupeKey: `${scope}\0${source.id}\0${adapterKey}`,
-                    query: plan,
-                    source,
-                },
-            ]
-        })
-        if (continuation) {
-            if (
-                plans.length !== 1 ||
-                continuation.binding !== (await continuationBinding(plans[0]!.source.id))
-            ) {
-                throw invalidContinuation()
+        const plans: Plan[] = []
+        for (let index = 0; index < sources.length; index += 1) {
+            const source = sources[index]!
+            const adapterQuery = contract.plan(current, source.definition)
+            if (adapterQuery !== undefined) plans.push(createPlan(source, adapterQuery, 'run'))
+        }
+        const binding = (source: RuntimeAdapter) =>
+            cursorBinding([scope, name, queryKey, source.id])
+        const expectedBinding =
+            continuation && plans.length === 1 ? await binding(plans[0]!.source) : undefined
+        if (continuation && (plans.length !== 1 || continuation.binding !== expectedBinding)) {
+            throw invalidCursor()
+        }
+        execution.signal?.throwIfAborted()
+        let merged: CapabilityExecutionResult
+        if (plans.length === 1) {
+            const plan = plans[0]!
+            const result = await schedule(plan, execution.signal)
+            merged = executionResult(
+                contract.merge(current, [{ adapter: plan.source, plan: plan.query, result }]),
+            )
+        } else {
+            const results = await Promise.all(plans.map((item) => schedule(item, execution.signal)))
+            merged = executionResult(
+                contract.merge(
+                    current,
+                    plans.map((item, index) => ({
+                        adapter: item.source,
+                        plan: item.query,
+                        result: results[index]!,
+                    })),
+                ),
+            )
+        }
+        const nativeCursor = merged.nativeCursor
+        if (nativeCursor !== undefined) {
+            if (!contract.continue || plans.length !== 1) {
+                throw new InsightError(
+                    'UNSUPPORTED_OPERATION',
+                    `Capability "${name}" cannot continue this query`,
+                )
+            }
+            if (nativeCursor === continuation?.nativeCursor) {
+                throw invalidQuery('Adapter returned a repeated native cursor')
             }
         }
-        const executed = await executePlans(plans, execution)
-        const merged = contract.merge(
-            query,
-            plans.map((plan, index) => ({
-                adapter: plan.source,
-                plan: plan.query,
-                result: executed[index]!,
-            })),
-        )
-        const nativeCursor = validateExecutionResult(merged).nativeCursor
-        if (continuation && nativeCursor === continuation.nativeCursor) {
-            throw new InsightError('INVALID_QUERY', 'Adapter returned a repeated native cursor')
-        }
-        if (nativeCursor && !contract.continue) {
-            throw new InsightError(
-                'UNSUPPORTED_OPERATION',
-                `Capability "${name}" does not support pagination`,
-            )
-        }
-        if (nativeCursor && plans.length !== 1) {
-            throw new InsightError(
-                'UNSUPPORTED_OPERATION',
-                'Multi-adapter pagination is not supported',
-            )
-        }
-        const next = nativeCursor
-            ? encodeContinuation({
-                  binding: await continuationBinding(plans[0]!.source.id),
-                  capability: name,
-                  nativeCursor,
-                  query: continuation?.query ?? requireQuery(input),
-                  queryKey,
-                  scope,
-              })
-            : undefined
+        const next =
+            nativeCursor === undefined
+                ? undefined
+                : encodeCursor({
+                      binding: expectedBinding ?? (await binding(plans[0]!.source)),
+                      nativeCursor,
+                  })
         return queryResult(merged, now(), next)
     }
 
     const scopedClient = (scope: RuntimeScope) => {
-        const client: Record<string, unknown> = Object.create(null)
-        Object.defineProperty(client, 'next', {
-            enumerable: true,
-            value: async (result: unknown, execution: QueryExecutionOptions = {}) => {
-                const continuation = resultContinuation(result)
-                if (continuation.scope !== scope.name) throw invalidContinuation()
-                const capability = scope.capabilities.get(continuation.capability)
-                if (!capability) throw invalidContinuation()
-                return instrument(
-                    'insight.query',
-                    { 'insight.scope': scope.name },
-                    async (span) => {
-                        execution.signal?.throwIfAborted()
-                        span.setAttribute('insight.query.count', 1)
-                        return executeCapability(
-                            capability,
-                            continuation.query,
-                            execution,
-                            continuation,
-                        )
-                    },
-                )
+        const pipeline: TrackPipeline = {
+            async deliver(event) {
+                if (scope.destinations.length === 0) {
+                    throw new InsightError(
+                        'CAPABILITY_UNAVAILABLE',
+                        'No Provider event destination is configured in the Scope',
+                    )
+                }
+                await deliverEvent(scope.destinations, event)
             },
-        })
+            async prepare(
+                name,
+                properties,
+                origin,
+                context = options.instrumentation?.activeTraceContext?.(),
+            ) {
+                const validator: EventValidator | undefined = validators.get(name)
+                if (!validator) throw new InsightError('INVALID_EVENT', `Unknown event: ${name}`)
+                return {
+                    ...(context ? { context } : {}),
+                    id: crypto.randomUUID(),
+                    name,
+                    origin,
+                    properties: await validator(properties),
+                    timestamp: now().toISOString(),
+                }
+            },
+        }
+        const client: Record<string, unknown> = Object.create(null)
         Object.defineProperty(client, 'track', {
             enumerable: true,
-            value: async (name: string, properties?: Readonly<Record<string, unknown>>) => {
+            value: (name: string, properties?: unknown) => {
+                // Events belong to the caller's span, not Insight's own Track span.
                 const context = options.instrumentation?.activeTraceContext?.()
                 return instrument(
                     'insight.event.track',
                     { 'insight.event.name': name, 'insight.scope': scope.name },
-                    async () => {
-                        const validator = eventValidators.get(name)
-                        if (!validator)
-                            throw new InsightError('INVALID_QUERY', `Unknown event: ${name}`)
-                        const normalized = validator(properties)
-                        if (scope.destinations.length === 0) {
-                            throw new InsightError(
-                                'CAPABILITY_UNAVAILABLE',
-                                'No Provider event destination is configured in the Scope',
-                            )
-                        }
-                        const event = {
-                            ...(context ? { context } : {}),
-                            id: crypto.randomUUID(),
-                            name,
-                            origin: 'server' as const,
-                            properties: normalized,
-                            timestamp: now().toISOString(),
-                        }
-                        await deliverEvent(scope.destinations, event)
-                    },
+                    async () =>
+                        pipeline.deliver(
+                            await pipeline.prepare(name, properties, 'server', context),
+                        ),
                 )
             },
         })
         for (const capability of scope.capabilities.values()) {
             Object.defineProperty(client, capability.name, {
                 enumerable: true,
-                value: (query: unknown, execution: QueryExecutionOptions = {}) =>
-                    instrument('insight.query', { 'insight.scope': scope.name }, async (span) => {
+                value: (input: unknown, execution: QueryExecutionOptions = {}) =>
+                    instrument('insight.query', { 'insight.scope': scope.name }, async () => {
                         execution.signal?.throwIfAborted()
-                        span.setAttribute('insight.query.count', 1)
-                        return executeCapability(capability, query, execution)
+                        return query(capability, input, execution)
                     }),
             })
         }
+        pipelines.set(client, pipeline)
         return client
     }
 
+    const clients = new Map([...scopes.values()].map((scope) => [scope.name, scopedClient(scope)]))
     const client = options.scopes
         ? {
-              ...(history ? { history } : {}),
               scope(name: string) {
-                  const scope = scopes.get(name)
-                  if (!scope) throw new InsightError('SOURCE_NOT_FOUND', `Unknown Scope: ${name}`)
-                  return scopedClient(scope)
+                  const scoped = clients.get(name)
+                  if (!scoped) throw new InsightError('SOURCE_NOT_FOUND', `Unknown Scope: ${name}`)
+                  return scoped
               },
           }
-        : { ...(history ? { history } : {}), ...scopedClient(scopes.get(defaultScope)!) }
+        : clients.get(defaultScope)!
+    if (history)
+        Object.defineProperty(client, 'history', { enumerable: true, value: history.controller })
 
     // Configuration validation and generated methods preserve the erased generic contract.
-    // eslint-disable-next-line typescript/no-unsafe-type-assertion
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
     return client as unknown as InsightClient<TOptions>
 }
 
-function runtimeScopes(options: CreateInsightOptions): Map<string, RuntimeScope> {
+const runtimeScopes = (options: CreateInsightOptions): Map<string, RuntimeScope> => {
     if ((options.providers === undefined) === (options.scopes === undefined)) {
-        throw new InsightError(
-            'INVALID_QUERY',
-            'Configure either providers for one Scope or scopes for multiple Scopes',
-        )
+        throw invalidConfiguration('Configure either providers for one Scope or scopes')
     }
-    const configured: [string, readonly ProviderDefinition[]][] = []
-    if (options.scopes) configured.push(...Object.entries(options.scopes))
-    else configured.push([defaultScope, options.providers!])
-    const scopes = new Map<string, RuntimeScope>()
-    for (const [name, providers] of configured) {
-        if (!/^[a-z][A-Za-z0-9]*$/.test(name)) {
-            throw new InsightError(
-                'INVALID_QUERY',
-                `Scope "${name}" must use a lower-camel-case ASCII identifier`,
-            )
-        }
-        scopes.set(name, runtimeScope(name, providers))
-    }
-    if (scopes.size === 0) throw new InsightError('INVALID_QUERY', 'At least one Scope is required')
-    return scopes
+    const configured = options.scopes
+        ? Object.entries(options.scopes)
+        : [[defaultScope, options.providers!] as const]
+    if (configured.length === 0) throw invalidConfiguration('At least one Scope is required')
+    return new Map(
+        configured.map(([name, providers]) => {
+            if (!identifier.test(name)) {
+                throw invalidConfiguration(`Scope "${name}" must be a lower-camel-case identifier`)
+            }
+            return [name, runtimeScope(name, providers)]
+        }),
+    )
 }
 
-function runtimeScope(name: string, providers: readonly ProviderDefinition[]): RuntimeScope {
+const runtimeScope = (name: string, providers: readonly ProviderDefinition[]): RuntimeScope => {
     const providerIds = new Set<string>()
-    const adapters: RuntimeAdapter[] = []
+    const adapters: ScheduledAdapter[] = []
     const capabilities = new Map<string, RuntimeCapability>()
     const destinations: EventDestination[] = []
     for (const provider of providers) {
         if (!/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(provider.id)) {
-            throw new InsightError(
-                'INVALID_QUERY',
-                `Provider id "${provider.id}" must use strict ASCII kebab-case`,
-            )
+            throw invalidConfiguration(`Provider id "${provider.id}" must use ASCII kebab-case`)
         }
         if (providerIds.has(provider.id)) {
-            throw new InsightError('INVALID_QUERY', `Provider id "${provider.id}" is duplicated`)
+            throw invalidConfiguration(`Provider id "${provider.id}" is duplicated`)
         }
         providerIds.add(provider.id)
         const destination = provider.events
         if (destination) destinations.push(destination)
         for (const [key, value] of Object.entries(provider.adapters ?? {})) {
-            if (!/^[a-z][A-Za-z0-9]*$/.test(key)) {
-                throw new InsightError(
-                    'INVALID_QUERY',
+            if (!identifier.test(key)) {
+                throw invalidConfiguration(
                     `Adapter key "${key}" for Provider "${provider.id}" must use lower camel case`,
                 )
             }
-            const definition = adapterDefinition(value, key)
-            const contract = definition.contract
-            if (!/^[a-z][A-Za-z0-9]*$/.test(contract.name)) {
-                throw new InsightError(
-                    'INVALID_QUERY',
-                    `Capability name "${contract.name}" must use lower camel case`,
-                )
+            if (!isAdapterDefinition(value)) {
+                throw invalidConfiguration(`Adapter "${key}" has an invalid definition`)
             }
-            if (reservedCapabilityNames.has(contract.name)) {
-                throw new InsightError(
-                    'INVALID_QUERY',
-                    `Capability name "${contract.name}" is reserved by the Insight client`,
-                )
+            const contract = value.contract
+            if (!identifier.test(contract.name) || reservedCapabilityNames.has(contract.name)) {
+                throw invalidConfiguration(`Capability name "${contract.name}" is not allowed`)
             }
-            const adapter = {
-                definition,
+            const live: AdapterExecute = async (query, context) => value.execute(query, context)
+            const adapter: ScheduledAdapter = {
+                definition: value,
                 id: `${provider.id}.${key}`,
                 key,
+                live,
                 provider,
+                run: live,
                 scope: name,
             }
             adapters.push(adapter)
             const capability = capabilities.get(contract.name)
             if (capability && capability.contract !== contract) {
-                throw new InsightError(
-                    'INVALID_QUERY',
+                throw invalidConfiguration(
                     `Capability "${contract.name}" uses conflicting contracts in Scope "${name}"`,
                 )
             }
-            if (capability) capability.adapters.push(adapter)
-            else {
+            if (capability) {
+                capability.adapters.push(adapter)
+                capability.definitions.push(value)
+            } else {
                 capabilities.set(contract.name, {
                     adapters: [adapter],
                     contract,
+                    definitions: [value],
                     name: contract.name,
                     scope: name,
                 })
@@ -552,41 +502,36 @@ function runtimeScope(name: string, providers: readonly ProviderDefinition[]): R
         }
     }
     for (const capability of capabilities.values()) {
-        capability.contract.validate?.(capability.adapters.map(({ definition }) => definition))
+        capability.contract.validate?.(capability.definitions)
     }
     return { adapters, capabilities, destinations, name }
 }
 
-function adapterDefinition(value: unknown, key: string): CapabilityAdapterDefinition {
-    if (!isAdapterDefinition(value)) {
-        throw new InsightError('INVALID_QUERY', `Adapter "${key}" has an invalid definition`)
-    }
-    return value
-}
-
-function queryResult(
-    value: CapabilityExecutionResult,
+const queryResult = (
+    result: CapabilityExecutionResult,
     queriedAt: Date,
     next?: InsightCursor,
-): QueryResult<Record<PropertyKey, unknown>, object> {
-    const result = validateExecutionResult(value)
-    const data = requireRecord(result.data, 'Capability data')
-    if (Object.hasOwn(data, 'meta')) {
-        throw new InsightError(
-            'INVALID_QUERY',
-            'Capability data cannot define the reserved meta field',
-        )
+): QueryResult<Record<PropertyKey, unknown>, object> => {
+    if (!isRecord(result.data) || Object.hasOwn(result.data, 'meta')) {
+        throw invalidQuery('Capability data must be an object without a meta field')
     }
-    const meta = result.meta === undefined ? {} : requireRecord(result.meta, 'Capability metadata')
-    const contributions = parseContributions(value.contributions)
-    const quality = mergeQuality([
-        parseQuality(result.quality),
-        ...contributions.map(({ quality: contribution }) => contribution),
-    ])
+    if (result.meta !== undefined && !isRecord(result.meta)) {
+        throw invalidQuery('Capability metadata must be an object')
+    }
+    const quality =
+        result.contributions && result.contributions.length > 0
+            ? mergeQuality([
+                  result.quality,
+                  // A contribution without Quality still counts as a live source for `source`.
+                  ...result.contributions.map((contribution) => contribution.quality ?? {}),
+              ])
+            : result.quality !== undefined
+              ? mergeQuality([result.quality])
+              : undefined
     return {
-        ...data,
+        ...result.data,
         meta: {
-            ...meta,
+            ...result.meta,
             ...(next ? { pagination: { next } } : {}),
             ...(quality ? { quality } : {}),
             queriedAt: queriedAt.toISOString(),
@@ -594,226 +539,17 @@ function queryResult(
     }
 }
 
-function validateExecutionResult(value: unknown): AdapterExecutionResult<unknown, object> {
+const executionResult = <T extends NativeResult>(value: T): T => {
     if (!isRecord(value) || !Object.hasOwn(value, 'data')) {
-        throw new InsightError('INVALID_QUERY', 'Adapter returned an invalid execution result')
+        throw invalidQuery('Adapter returned an invalid execution result')
     }
     if (
         value.nativeCursor !== undefined &&
         (typeof value.nativeCursor !== 'string' || value.nativeCursor.length === 0)
     ) {
-        throw new InsightError('INVALID_QUERY', 'Adapter native cursor must be a non-empty string')
-    }
-    // The data payload remains contract-owned after the shared envelope check.
-    // eslint-disable-next-line typescript/no-unsafe-type-assertion
-    return value as unknown as AdapterExecutionResult<unknown, object>
-}
-
-function parseContributions(value: unknown): readonly { quality?: QueryQuality }[] {
-    if (value === undefined) return []
-    if (!Array.isArray(value)) {
-        throw new InsightError('INVALID_QUERY', 'Query contributions must be an array')
-    }
-    return value.map((item) => {
-        const contribution = requireRecord(item, 'Query contribution')
-        return contribution.quality === undefined
-            ? {}
-            : { quality: parseQuality(contribution.quality)! }
-    })
-}
-
-function parseQuality(value: unknown): QueryQuality | undefined {
-    if (value === undefined) return undefined
-    const quality = requireRecord(value, 'Query quality')
-    const warnings = quality.warnings
-    if (warnings !== undefined && !Array.isArray(warnings)) {
-        throw new InsightError('INVALID_QUERY', 'Query quality warnings must be an array')
-    }
-    const parsedWarnings = warnings?.map((item) => {
-        const warning = requireRecord(item, 'Query quality warning')
-        if (typeof warning.code !== 'string' || typeof warning.message !== 'string') {
-            throw new InsightError(
-                'INVALID_QUERY',
-                'Query quality warnings require code and message strings',
-            )
-        }
-        return { code: warning.code, message: warning.message }
-    })
-    if (
-        quality.sampleRate !== undefined &&
-        (typeof quality.sampleRate !== 'number' ||
-            !Number.isFinite(quality.sampleRate) ||
-            quality.sampleRate < 0 ||
-            quality.sampleRate > 1)
-    ) {
-        throw new InsightError('INVALID_QUERY', 'Query quality sampleRate must be in [0, 1]')
-    }
-    const parsed = {
-        ...(quality.approximate === true ? { approximate: true } : {}),
-        ...(quality.partial === true ? { partial: true } : {}),
-        ...(quality.sampled === true ? { sampled: true } : {}),
-        ...(typeof quality.sampleRate === 'number' ? { sampleRate: quality.sampleRate } : {}),
-        ...(quality.thresholded === true ? { thresholded: true } : {}),
-        ...(parsedWarnings && parsedWarnings.length > 0 ? { warnings: parsedWarnings } : {}),
-    }
-    return Object.keys(parsed).length > 0 ? parsed : undefined
-}
-
-function mergeQuality(values: readonly (QueryQuality | undefined)[]): QueryQuality | undefined {
-    const quality = values.filter((value): value is QueryQuality => value !== undefined)
-    if (quality.length === 0) return undefined
-    const rates = quality.flatMap(({ sampleRate }) =>
-        sampleRate === undefined ? [] : [sampleRate],
-    )
-    const warnings = new Map<string, { code: string; message: string }>()
-    for (const item of quality.flatMap(({ warnings: items }) => items ?? [])) {
-        warnings.set(`${item.code}\0${item.message}`, item)
-    }
-    return {
-        ...(quality.some(({ approximate }) => approximate) ? { approximate: true } : {}),
-        ...(quality.some(({ partial }) => partial) ? { partial: true } : {}),
-        ...(quality.some(({ sampled }) => sampled) ? { sampled: true } : {}),
-        ...(rates.length > 0 ? { sampleRate: Math.min(...rates) } : {}),
-        ...(quality.some(({ thresholded }) => thresholded) ? { thresholded: true } : {}),
-        ...(warnings.size > 0 ? { warnings: [...warnings.values()] } : {}),
-    }
-}
-
-type EventValidator = (properties: unknown) => Readonly<Record<string, unknown>>
-
-export function compileEvents(events: EventDefinitions | undefined): Map<string, EventValidator> {
-    const validators = new Map<string, EventValidator>()
-    for (const [name, definition] of Object.entries(events ?? {})) {
-        if (!definition.properties) {
-            validators.set(name, (properties) => {
-                if (
-                    properties !== undefined &&
-                    (!isRecord(properties) || Object.keys(properties).length > 0)
-                ) {
-                    throw new InsightError(
-                        'INVALID_QUERY',
-                        `Event "${name}" does not accept properties`,
-                    )
-                }
-                return {}
-            })
-            continue
-        }
-        const properties = Object.entries(definition.properties).map(
-            ([property, expected]) => [property, compileEventProperty(expected)] as const,
-        )
-        const allowed = new Set(properties.map(([property]) => property))
-        validators.set(name, (input) => {
-            if (!isRecord(input)) {
-                throw new InsightError('INVALID_QUERY', `Event "${name}" requires properties`)
-            }
-            for (const property of Object.keys(input)) {
-                if (!allowed.has(property)) {
-                    throw new InsightError(
-                        'INVALID_QUERY',
-                        `Unknown property "${property}" for event "${name}"`,
-                    )
-                }
-            }
-            for (const [property, validate] of properties) {
-                if (!Object.hasOwn(input, property)) {
-                    throw new InsightError(
-                        'INVALID_QUERY',
-                        `Missing property "${property}" for event "${name}"`,
-                    )
-                }
-                if (!validate(input[property])) {
-                    throw new InsightError(
-                        'INVALID_QUERY',
-                        `Invalid property "${property}" for event "${name}"`,
-                    )
-                }
-            }
-            return Object.fromEntries(Object.entries(input))
-        })
-    }
-    return validators
-}
-
-async function deliverEvent(
-    destinations: readonly EventDestination[],
-    event: Parameters<EventDestination['track']>[0],
-): Promise<void> {
-    const deliveries = destinations.map((destination) => ({
-        destination,
-        error: undefined as unknown,
-        failed: false,
-    }))
-    const attempt = async (delivery: (typeof deliveries)[number]): Promise<void> => {
-        try {
-            await delivery.destination.track(event)
-            delivery.failed = false
-        } catch (error) {
-            delivery.error = error
-            delivery.failed = true
-        }
-    }
-
-    await Promise.all(deliveries.map(attempt))
-    await Promise.all(
-        deliveries
-            .filter(
-                (delivery) =>
-                    delivery.failed &&
-                    delivery.error instanceof ProviderError &&
-                    delivery.error.retryable === true,
-            )
-            .map(attempt),
-    )
-    const failed = deliveries.find((delivery) => delivery.failed)
-    if (failed) throw failed.error
-}
-
-const compileEventProperty = (expected: EventProperty): ((value: unknown) => boolean) => {
-    if (Array.isArray(expected)) {
-        const values = new Set(expected)
-        return (value) => typeof value === 'string' && values.has(value)
-    }
-    if (expected === 'number') return (value) => typeof value === 'number' && Number.isFinite(value)
-    return (value) => typeof value === expected
-}
-
-function invalidAdapterKey(adapter: string): never {
-    throw new InsightError('INVALID_QUERY', `Adapter "${adapter}" returned a non-string query key`)
-}
-
-function requireRecord(value: unknown, name: string): Record<string, unknown> {
-    if (!isRecord(value)) throw new InsightError('INVALID_QUERY', `${name} must be an object`)
-    return value
-}
-
-function requireQuery(value: unknown): object {
-    if (!isRecord(value)) {
-        throw new InsightError('UNSUPPORTED_OPERATION', 'Pagination query is not serializable')
+        throw invalidQuery('Adapter native cursor must be a non-empty string')
     }
     return value
-}
-
-function resultContinuation(value: unknown): Continuation {
-    if (!isRecord(value) || !isRecord(value.meta) || !isRecord(value.meta.pagination)) {
-        throw new InsightError('INVALID_QUERY', 'Query result has no continuation')
-    }
-    const next = value.meta.pagination.next
-    if (typeof next !== 'string' || next.length === 0) {
-        throw new InsightError('INVALID_QUERY', 'Query result has no continuation')
-    }
-    return decodeContinuation(next)
-}
-
-async function continuationBinding(adapter: string): Promise<string> {
-    const digest = new Uint8Array(
-        await crypto.subtle.digest('SHA-256', new TextEncoder().encode(adapter)),
-    )
-    return [...digest.subarray(0, 16)].map((byte) => byte.toString(16).padStart(2, '0')).join('')
-}
-
-function isRecord(value: unknown): value is Record<PropertyKey, unknown> {
-    return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 const isAdapterDefinition = (value: unknown): value is CapabilityAdapterDefinition =>
@@ -824,6 +560,4 @@ const isAdapterDefinition = (value: unknown): value is CapabilityAdapterDefiniti
     typeof value.contract.plan === 'function' &&
     typeof value.contract.key === 'function' &&
     typeof value.contract.merge === 'function' &&
-    typeof value.normalize === 'function' &&
-    typeof value.key === 'function' &&
     typeof value.execute === 'function'

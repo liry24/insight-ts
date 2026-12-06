@@ -9,7 +9,7 @@ import {
     type TraceData,
 } from '../src/traces/index.ts'
 
-const time = { from: '2026-08-01', to: '2026-08-02' }
+const time = { from: '2026-08-01T00:00:00Z', to: '2026-08-02T00:00:00Z' }
 
 describe('canonical Traces', () => {
     it('normalizes portable filters and preserves span relationships', async () => {
@@ -26,7 +26,7 @@ describe('canonical Traces', () => {
                             id: 'root',
                             kind: 'server' as const,
                             name: 'GET /checkout',
-                            startTime: '2026-08-01T03:00Z',
+                            startTime: '2026-08-01T03:00:00Z',
                             status: 'error' as const,
                             traceId: 'trace-new',
                         },
@@ -38,7 +38,7 @@ describe('canonical Traces', () => {
                             traceId: 'trace-new',
                         },
                     ],
-                    startTime: '2026-08-01T03:00Z',
+                    startTime: '2026-08-01T03:00:00Z',
                     status: 'error' as const,
                     traceId: 'trace-new',
                 },
@@ -46,8 +46,8 @@ describe('canonical Traces', () => {
         }))
         const second = vi.fn(() => ({
             traces: [
-                { startTime: '2026-08-01T03:00Z', traceId: 'trace-new' },
-                { startTime: '2026-08-01T02:00Z', traceId: 'trace-old' },
+                { startTime: '2026-08-01T03:00:00Z', traceId: 'trace-new' },
+                { startTime: '2026-08-01T02:00:00Z', traceId: 'trace-old' },
             ],
         }))
         const options = {
@@ -108,7 +108,7 @@ describe('canonical Traces', () => {
                             execute: ({ where }) => ({
                                 traces: [
                                     {
-                                        startTime: '2026-08-01',
+                                        startTime: '2026-08-01T00:00:00Z',
                                         traceId: String(where?.[0]?.value),
                                     },
                                 ],

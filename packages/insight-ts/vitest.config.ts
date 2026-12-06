@@ -1,6 +1,11 @@
-import Vue from 'unplugin-vue/vite'
 import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
-    plugins: [Vue()],
+    test: {
+        exclude: [
+            '**/node_modules/**',
+            '**/dist/**',
+            ...(process.env.INSIGHT_LIVE === '1' ? [] : ['test/live.*.test.ts']),
+        ],
+    },
 })

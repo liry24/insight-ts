@@ -2,17 +2,23 @@
 const features = [
     {
         title: 'History',
-        description: 'Backfill Source-declared Metric ranges and keep any reduction visible.',
+        description:
+            'Keep additive metrics past provider retention in any unstorage-style KV store.',
     },
     {
         title: 'Events',
         description:
-            'Validate application events while Providers retain their native transport behavior.',
+            'Validate events with any Standard Schema library and deliver them to every destination.',
     },
     {
-        title: 'UI',
+        title: 'Nuxt',
         description:
-            'Render existing Metric results without coupling charts to Providers or History.',
+            'One server config file provides a typed useInsight(), a browser relay, and a sync task.',
+    },
+    {
+        title: 'OpenTelemetry',
+        description:
+            'Emit insight.* spans and attach active trace context to tracked events automatically.',
     },
 ]
 </script>
@@ -28,20 +34,21 @@ const features = [
                     <h2
                         class="text-highlighted mt-4 text-4xl leading-tight font-semibold tracking-tight text-balance sm:text-5xl"
                     >
-                        Add History, events, and UI when your product needs them.
+                        Add History, events, Nuxt, or OpenTelemetry when needed.
                     </h2>
                     <p class="text-muted mt-6 text-lg leading-8">
-                        History backfills Source-declared Metric ranges. Events and UI remain
-                        optional, so the core query path stays focused on the data your application
-                        needs.
+                        History answers matching metric queries from storage and fetches only
+                        missing gaps live. Events and framework integrations stay separate so core
+                        queries remain lean.
                     </p>
 
                     <pre
-                        class="mt-8 overflow-x-auto rounded-2xl border border-default bg-muted/30 p-5 font-mono text-sm leading-7 sm:p-7"
+                        class="border-default bg-muted/30 mt-8 overflow-x-auto rounded-2xl border p-5 font-mono text-sm leading-7 sm:p-7"
                     ><code><span class="text-dimmed">await</span> insight.history.sync({ range })</code></pre>
 
                     <p class="text-dimmed mt-4 text-sm">
-                        History repositories stay small: `coverage`, `read`, and `write`.
+                        History needs only <code>getItem</code>, <code>setItem</code>, and
+                        <code>removeItem</code>.
                     </p>
                 </div>
 
@@ -49,7 +56,7 @@ const features = [
                     <article
                         v-for="(feature, index) in features"
                         :key="feature.title"
-                        class="rounded-2xl border border-default p-6"
+                        class="border-default rounded-2xl border p-6"
                     >
                         <span class="text-dimmed font-mono text-xs">0{{ index + 1 }}</span>
                         <h3 class="text-highlighted mt-8 text-lg font-semibold">
@@ -63,14 +70,15 @@ const features = [
             </div>
 
             <div
-                class="mt-20 flex flex-col gap-6 rounded-3xl border border-default bg-muted/30 p-7 sm:mt-28 sm:flex-row sm:items-center sm:justify-between sm:p-10"
+                class="border-default bg-muted/30 mt-20 flex flex-col gap-6 rounded-3xl border p-7 sm:mt-28 sm:flex-row sm:items-center sm:justify-between sm:p-10"
             >
                 <div>
                     <p class="text-highlighted text-2xl font-semibold tracking-tight sm:text-3xl">
-                        Start with one typed Source.
+                        Start with one typed provider.
                     </p>
                     <p class="text-muted mt-2">
-                        Add Providers, History, and UI only where the application needs them.
+                        Add History, events, Nuxt, or OpenTelemetry only where the application needs
+                        them.
                     </p>
                 </div>
                 <div class="flex shrink-0 flex-wrap gap-3">

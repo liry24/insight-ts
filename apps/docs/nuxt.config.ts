@@ -5,25 +5,8 @@ export default defineNuxtConfig({
 
     extends: ['docus'],
 
-    modules: ['insight-ts/nuxt', '@vueuse/nuxt'],
-
     experimental: {
         nitroAutoImports: true,
-    },
-
-    insight: {
-        providers: {
-            cloudflare: { webAnalytics: true },
-        },
-    },
-
-    runtimeConfig: {
-        cloudflare: {
-            accountId: '',
-            apiToken: '',
-            host: 'insight.liria.me',
-            siteTag: '',
-        },
     },
 
     nitro: {
@@ -77,9 +60,6 @@ export default defineNuxtConfig({
     routeRules: {
         '/**': { headers: { 'Cache-Control': 'no-store' } },
         '/api': { redirect: '/reference/api' },
-        '/api/demo': {
-            headers: { 'Cloudflare-CDN-Cache-Control': 'public, max-age=14400' },
-        },
     },
 
     llms: {

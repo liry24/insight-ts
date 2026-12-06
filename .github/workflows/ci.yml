@@ -4,25 +4,50 @@ on:
     push:
         branches: [main]
     pull_request:
+    merge_group:
     workflow_dispatch:
 
-permissions:
-    contents: read
+permissions: {}
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.event.number || github.sha }}
+    cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
-    check:
+    build:
+        permissions:
+            contents: read
         runs-on: ubuntu-latest
+        timeout-minutes: 15
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   persist-credentials: false
-            - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+            - uses: ./.github/actions/setup
+            - name: Build SDK, publint, and ATTW
+              run: bun run build:sdk
+            - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
               with:
-                  node-version: 24
-            - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+                  if-no-files-found: error
+                  name: insight-ts-dist-${{ github.sha }}
+                  path: packages/insight-ts/dist
+                  retention-days: 1
+
+    lint:
+        needs: build
+        permissions:
+            contents: read
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
-                  bun-version: 1.4.2
-            - run: bun ci
+                  persist-credentials: false
+            - uses: ./.github/actions/setup
+            - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+              with:
+                  name: insight-ts-dist-${{ github.sha }}
+                  path: packages/insight-ts/dist
             - name: Format
               run: bun run format:check
             - name: Lint
@@ -31,11 +56,88 @@ jobs:
               run: bun run workspace:check
             - name: Unused code and dependencies
               run: bun run unused
+
+    typecheck:
+        needs: build
+        permissions:
+            contents: read
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - uses: ./.github/actions/setup
+            - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+              with:
+                  name: insight-ts-dist-${{ github.sha }}
+                  path: packages/insight-ts/dist
             - name: Typecheck
               run: bun run typecheck
+
+    test:
+        needs: build
+        permissions:
+            contents: read
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - uses: ./.github/actions/setup
+            - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+              with:
+                  name: insight-ts-dist-${{ github.sha }}
+                  path: packages/insight-ts/dist
             - name: Test
               run: bun run test
-            - name: Build, publint, and ATTW
-              run: bun run build
-            - name: Packed consumer contracts
-              run: bun run test:consumers
+
+    docs:
+        permissions:
+            contents: read
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - uses: ./.github/actions/setup
+            - name: Build docs
+              run: bun run build:docs
+
+    consumer:
+        needs: build
+        permissions:
+            contents: read
+        strategy:
+            fail-fast: false
+            matrix:
+                consumer:
+                    - core-ts6
+                    - core-ts7
+                    - nuxt-nitro2
+                    - nuxt-nitro3
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+            - uses: ./.github/actions/setup
+            - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+              with:
+                  name: insight-ts-dist-${{ github.sha }}
+                  path: packages/insight-ts/dist
+            - name: Packed consumer (${{ matrix.consumer }})
+              run: bun packages/insight-ts/scripts/test-consumers.ts ${{ matrix.consumer }}
+
+    ci-ok:
+        if: always()
+        needs: [build, lint, typecheck, test, docs, consumer]
+        runs-on: ubuntu-latest
+        steps:
+            - name: Require blocking jobs
+              env:
+                  NEEDS: ${{ toJSON(needs) }}
+              run: jq -e 'all(.[]; .result == "success")' <<< "$NEEDS"

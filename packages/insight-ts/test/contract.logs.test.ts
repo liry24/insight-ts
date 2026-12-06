@@ -5,7 +5,7 @@ import { describe, expect, expectTypeOf, it, vi } from 'vitest'
 import { createInsight, defineProvider } from '../src/core/index.ts'
 import { defineLogAdapter, type LogData, type NormalizedLogQuery } from '../src/logs/index.ts'
 
-const time = { from: '2026-08-01', to: '2026-08-02' }
+const time = { from: '2026-08-01T00:00:00Z', to: '2026-08-02T00:00:00Z' }
 
 describe('canonical Logs', () => {
     it('normalizes filters and merges adapters by stable id and timestamp', async () => {
@@ -15,14 +15,14 @@ describe('canonical Logs', () => {
                     body: 'older',
                     id: 'a',
                     severity: 'info' as const,
-                    timestamp: '2026-08-01T01:00Z',
+                    timestamp: '2026-08-01T01:00:00Z',
                 },
                 {
                     attributes: { request: { cached: false, size: 42 } },
                     body: { message: 'structured', retry: false },
                     id: 'shared',
                     severity: 'error' as const,
-                    timestamp: '2026-08-01T03:00Z',
+                    timestamp: '2026-08-01T03:00:00Z',
                     traceId: 'trace-1',
                 },
             ],
@@ -30,8 +30,8 @@ describe('canonical Logs', () => {
         }))
         const second = vi.fn(() => ({
             logs: [
-                { body: 'duplicate', id: 'shared', timestamp: '2026-08-01T03:00Z' },
-                { body: 'middle', id: 'b', timestamp: '2026-08-01T02:00Z' },
+                { body: 'duplicate', id: 'shared', timestamp: '2026-08-01T03:00:00Z' },
+                { body: 'middle', id: 'b', timestamp: '2026-08-01T02:00:00Z' },
             ],
         }))
         const options = {
@@ -39,7 +39,7 @@ describe('canonical Logs', () => {
             filters: ['severity'] as const,
         }
         const insight = createInsight({
-            now: () => new Date('2026-08-02T00:00Z'),
+            now: () => new Date('2026-08-02T00:00:00Z'),
             providers: [
                 defineProvider({
                     adapters: { application: defineLogAdapter({ ...options, execute: first }) },
@@ -108,7 +108,7 @@ describe('canonical Logs', () => {
                     adapters: {
                         logs: defineLogAdapter({
                             execute: () => ({
-                                logs: [{ id: '', timestamp: '2026-08-01T00:00Z' }],
+                                logs: [{ id: '', timestamp: '2026-08-01T00:00:00Z' }],
                             }),
                         }),
                     },

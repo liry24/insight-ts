@@ -2,13 +2,14 @@
     "extends": "../../tsconfig.json",
     "compilerOptions": {
         "rootDir": ".",
-        "types": ["bun", "vitest/globals"]
+        "types": ["bun"]
     },
     "include": [
+        "benchmark/**/*.ts",
         "scripts/**/*.ts",
         "src/**/*.ts",
-        "src/**/*.vue",
         "test/**/*.ts",
-        "tsdown.config.ts"
+        "tsdown.config.ts",
+        "vitest.config.ts"
     ]
 }

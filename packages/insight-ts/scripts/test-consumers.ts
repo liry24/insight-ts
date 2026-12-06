@@ -1,189 +1,255 @@
-/* eslint-disable no-await-in-loop -- packed consumers intentionally run in isolated directories */
+/* oxlint-disable no-await-in-loop -- packed consumers intentionally run in isolated directories */
 
 import { access, mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { dirname, join } from 'node:path'
+
+import { bunCache, installConsumer, packTarball, run, tempEnv } from './shared/pack.ts'
 
 interface Consumer {
-    dependencies?: readonly string[]
+    dependencies: readonly string[]
+    files: Readonly<Record<string, string>>
     forbiddenDependencies?: readonly string[]
     name: string
-    nuxt?: boolean
-    runtimeError?: string
-    source: string
+    /** Build, type-check the server, and exercise the production server over HTTP. */
+    nuxt?: 2 | 3
 }
 
 const packageRoot = join(import.meta.dir, '..')
-const cache = new TextDecoder()
-    .decode(Bun.spawnSync([process.execPath, 'pm', 'cache']).stdout)
-    .trim()
+const cache = bunCache()
 const root = await mkdtemp(join(tmpdir(), 'insight-ts-consumers-'))
 
-const consumers: readonly Consumer[] = [
-    {
-        forbiddenDependencies: ['@tanstack/charts', 'd3-shape'],
-        name: 'core',
-        source: `import { createInsight, defineProvider } from 'insight-ts'
-import { cloudflare } from 'insight-ts/cloudflare'
+const coreSource = `import { createInsight, defineInsightConfig, defineProvider, InsightError, relayEvents } from 'insight-ts'
+import { createBrowserInsight } from 'insight-ts/browser'
+import { cloudflareAnalyticsEngine, cloudflareWebAnalytics } from 'insight-ts/cloudflare'
 import { googleSearchConsole } from 'insight-ts/google-search-console'
+import { createHistory } from 'insight-ts/history'
 import { defineLogAdapter } from 'insight-ts/logs'
 import { defineMetricAdapter, type MetricProjection } from 'insight-ts/metrics'
+import { createOpenTelemetryInstrumentation } from 'insight-ts/opentelemetry'
 import { defineTraceAdapter } from 'insight-ts/traces'
 
+const time = { from: '2026-08-01T00:00:00Z', to: '2026-08-02T00:00:00Z' }
 const value = defineMetricAdapter({
-  execute: () => ({ points: [{ values: { value: 42 } }], values: { value: 42 } }),
-  metrics: { value: {} },
+  execute: (query) => ({ points: [{ time: query.time.from, values: { value: 42 } }], values: { value: 42 } }),
+  metrics: { value: { aggregation: 'sum' } },
 })
-const logs = defineLogAdapter({ execute: () => ({ logs: [{ id: 'log-1', timestamp: '2026-08-01' }] }) })
-const traces = defineTraceAdapter({ execute: () => ({ traces: [{ startTime: '2026-08-01', traceId: 'trace-1' }] }) })
-const insight = createInsight({ providers: [defineProvider({ adapters: { logs, traces, value }, id: 'app' })] })
-const [logResult, traceResult, valueResult] = await Promise.all([
-  insight.logs({ time: { from: '2026-08-01', to: '2026-08-02' } }),
-  insight.traces({ time: { from: '2026-08-01', to: '2026-08-02' } }),
-  insight.metrics({ metrics: ['value'], time: { from: '2026-08-01', to: '2026-08-02' } }),
+const logs = defineLogAdapter({
+  execute: ({ nativeCursor }) => nativeCursor
+    ? { logs: [{ id: 'log-0', timestamp: '2026-08-01T00:00:00Z' }] }
+    : { logs: [{ id: 'log-1', timestamp: '2026-08-01T00:01:00Z' }], nativeCursor: 'next' },
+})
+const traces = defineTraceAdapter({ execute: () => ({ traces: [{ startTime: '2026-08-01T00:00:00Z', traceId: 'trace-1' }] }) })
+const delivered: string[] = []
+const provider = defineProvider({
+  adapters: { logs, traces, value },
+  events: { track: (event) => void delivered.push(event.name) },
+  id: 'app',
+})
+const config = defineInsightConfig({
+  events: { ping: true },
+  instrumentation: createOpenTelemetryInstrumentation(),
+  providers: [provider],
+})
+const insight = createInsight(config)
+
+const [first, traceResult, valueResult] = await Promise.all([
+  insight.logs({ limit: 1, time }),
+  insight.traces({ time }),
+  insight.metrics({ metrics: ['value'], time }),
 ])
-if (valueResult.aggregate.value !== 42 || logResult.logs[0]?.id !== 'log-1' || traceResult.traces[0]?.traceId !== 'trace-1') throw new Error('Packed Core runtime failed')
+if (!first.meta.pagination) throw new Error('Packed Log pagination failed')
+const second = await insight.logs({ cursor: first.meta.pagination.next, limit: 1, time })
+if (valueResult.aggregate.value !== 42 || second.logs[0]?.id !== 'log-0' || traceResult.traces[0]?.traceId !== 'trace-1') {
+  throw new Error('Packed Core runtime failed')
+}
 const rowsProjection: MetricProjection = 'rows'
-const rowResult = await insight.metrics({
-  metrics: ['value'], projection: rowsProjection,
-  time: { from: '2026-08-01', to: '2026-08-02' },
-})
+const rowResult = await insight.metrics({ metrics: ['value'], projection: rowsProjection, time: { ...time, grain: 'day' } })
 if (rowResult.rows[0]?.values.value !== 42 || 'aggregate' in rowResult) throw new Error('Packed Metric projection failed')
 // @ts-expect-error rows-only results do not expose aggregate
 void rowResult.aggregate
-if (logResult.meta.pagination) {
-  await insight.next(logResult)
-}
 
-const webOnly = cloudflare({
-  accountId: 'account', apiToken: 'token', webAnalytics: { siteTag: 'site' },
+const relayed = await relayEvents(new Request('https://app.example/api/_insight/events', {
+  body: JSON.stringify({ events: [{ name: 'ping' }] }),
+  headers: { 'content-type': 'application/json' },
+  method: 'POST',
+}), insight)
+if (relayed.status !== 204 || delivered.join() !== 'ping') throw new Error('Packed event relay failed')
+
+const rejected = await insight.metrics({ metrics: ['value'], time: { from: '2026-08-01', to: '2026-08-02' } }).catch((error: unknown) => error)
+if (!(rejected instanceof InsightError) || rejected.code !== 'INVALID_QUERY') throw new Error('Packed InsightError failed')
+
+const items = new Map<string, unknown>()
+const archived = createInsight({
+  history: createHistory({
+    storage: {
+      getItem: (key) => items.get(key) ?? null,
+      removeItem: (key) => void items.delete(key),
+      setItem: (key, item) => void items.set(key, item),
+    },
+  }),
+  providers: [provider],
 })
+await archived.history.sync({ range: time })
+const restored = await archived.metrics({ metrics: ['value'], time })
+if (restored.aggregate.value !== 42 || restored.meta.quality?.source !== 'history') throw new Error('Packed History failed')
+
+const webOnly = cloudflareWebAnalytics({ accountId: 'account', apiToken: 'token', siteTag: 'site' })
 const cloudflareInsight = createInsight({ providers: [webOnly] })
-const fullCloudflare = createInsight({ providers: [cloudflare({
-  analyticsEngine: { dataset: 'events' }, webAnalytics: { siteTag: 'site' },
-})] })
+const fullCloudflare = createInsight({
+  providers: [
+    cloudflareWebAnalytics({ siteTag: 'site' }),
+    cloudflareAnalyticsEngine({ dataset: 'events' }),
+  ],
+})
 const searchInsight = createInsight({ providers: [googleSearchConsole({
   auth: { getAccessToken: async () => 'token' }, property: 'sc-domain:example.com',
 })] })
 
 async function verifyPublishedTypes() {
   const traffic = await cloudflareInsight.metrics({
-    dimensions: ['path'], metrics: ['pageViews'],
-    time: { from: '2026-08-01T00:00:00.000Z', to: '2026-08-02T00:00:00.000Z' },
+    dimensions: ['path'], metrics: ['pageViews'], time,
     where: { country: { in: ['JP'] } },
   })
   const pageViews: number | null = traffic.aggregate.pageViews
   void pageViews
   // @ts-expect-error an unconfigured canonical Metric is absent
-  cloudflareInsight.metrics({ metrics: ['events'], time: { from: '', to: '' } })
+  cloudflareInsight.metrics({ metrics: ['events'], time })
   // @ts-expect-error unsupported metric
-  cloudflareInsight.metrics({ metrics: ['clicks'], time: { from: '', to: '' } })
+  cloudflareInsight.metrics({ metrics: ['clicks'], time })
   // @ts-expect-error unsupported dimension
-  cloudflareInsight.metrics({ dimensions: ['query'], metrics: ['visits'], time: { from: '', to: '' } })
-
-  fullCloudflare.metrics({ metrics: ['events', 'visits'], time: { from: '', to: '' } })
-  await searchInsight.metrics({ metrics: ['clicks'], time: { from: '', to: '' } })
+  cloudflareInsight.metrics({ dimensions: ['query'], metrics: ['visits'], time })
+  // @ts-expect-error unsupported filter operator on country
+  cloudflareInsight.metrics({ metrics: ['visits'], time, where: { country: { contains: 'JP' } } })
+  // @ts-expect-error results continue by sending the query with its cursor
+  void insight.next
+  fullCloudflare.metrics({ metrics: ['events', 'visits'], time })
+  await searchInsight.metrics({ metrics: ['clicks'], time, where: { country: 'JP' } })
+  createBrowserInsight<{ ping: Record<never, never> }>({ endpoint: '/api/_insight/events' }).track('ping')
 }
 void verifyPublishedTypes
-`,
+`
+
+const consumers: readonly Consumer[] = [
+    {
+        dependencies: ['typescript@6.0.3', '@opentelemetry/api@1.9.1'],
+        files: { 'verify.ts': coreSource },
+        forbiddenDependencies: ['nuxt'],
+        name: 'core-ts6',
     },
     {
-        dependencies: ['nuxt@4.5.2'],
-        name: 'nuxt',
-        nuxt: true,
-        source: `import module, { type NuxtInsightModuleOptions } from 'insight-ts/nuxt'
-const options: NuxtInsightModuleOptions = {}
-if (typeof module !== 'function' || options.history) throw new Error('Packed Nuxt export failed')
-`,
+        dependencies: ['typescript@7.0.2', '@opentelemetry/api@1.9.1'],
+        files: { 'verify.ts': coreSource },
+        forbiddenDependencies: ['nuxt'],
+        name: 'core-ts7',
     },
-    {
-        dependencies: ['vue@3.5.42'],
-        name: 'vue-integration',
-        source: `import { createBrowserInsight } from 'insight-ts/browser'
-import { provideBrowserInsight, useBrowserInsight } from 'insight-ts/vue'
-import { createSSRApp, defineComponent, h } from 'vue'
-import { renderToString } from 'vue/server-renderer'
-const insight = createBrowserInsight({ fetch: globalThis.fetch })
-let injected
-const Child = defineComponent(() => { injected = useBrowserInsight(); return () => h('span', 'ok') })
-await renderToString(createSSRApp(defineComponent(() => { provideBrowserInsight(insight); return () => h(Child) })))
-if (injected !== insight) throw new Error('Packed Vue integration failed')
-`,
-    },
-    {
-        dependencies: ['vue@3.5.42'],
-        name: 'vue-ui-missing-chart-peers',
-        runtimeError: '@tanstack/charts',
-        source: `export {}
-await import('insight-ts/vue/ui')
-`,
-    },
-    vueUiConsumer('vue-ui-35', 'vue@3.5.42'),
-    vueUiConsumer('vue-ui-36', 'vue@3.6.0-rc.6'),
+    nuxtConsumer('nuxt-nitro2', 2, ['nuxt@4.7.0', 'typescript@6.0.3']),
+    nuxtConsumer('nuxt-nitro3', 3, [
+        'nuxt@4.7.1',
+        '@nuxt/nitro-v3-server@4.7.1',
+        'nitro@3.0.261103-rc',
+        'typescript@7.0.2',
+    ]),
 ]
 
 try {
-    const packed = await run(
-        [process.execPath, 'pm', 'pack', '--destination', root, '--ignore-scripts', '--quiet'],
-        packageRoot,
-    )
-    const filename = basename(packed.trim())
-    if (!filename.endsWith('.tgz')) throw new Error('bun pm pack did not report a tarball')
-    const tarball = join(root, filename)
-    for (const consumer of consumers) await verifyConsumer(consumer, tarball)
+    const tarball = await packTarball(packageRoot, root)
+    // `bun scripts/test-consumers.ts nuxt-nitro3` verifies only the named consumers.
+    const names = process.argv.slice(2)
+    for (const consumer of consumers) {
+        if (names.length === 0 || names.includes(consumer.name)) {
+            await verifyConsumer(consumer, tarball)
+        }
+    }
 } finally {
     await rm(root, { force: true, recursive: true })
 }
 
-function vueUiConsumer(name: string, vue: string): Consumer {
+/** A Nuxt app with a browser relay Scope, History on Nitro storage, and the sync Task. */
+function nuxtConsumer(name: string, nitro: 2 | 3, dependencies: readonly string[]): Consumer {
+    const storage = nitro === 3 ? 'kv' : 'storage'
     return {
-        dependencies: [vue, '@tanstack/charts@0.16.0', 'd3-shape@3.2.0', 'happy-dom@20.12.0'],
-        name,
-        source: `import { fileURLToPath } from 'node:url'
-import { Window } from 'happy-dom'
-const browser = new Window({ url: 'https://example.test' })
-Object.assign(globalThis, {
-  document: browser.document, window: browser, navigator: browser.navigator,
-  Element: browser.Element, HTMLElement: browser.HTMLElement, Node: browser.Node, SVGElement: browser.SVGElement,
-})
-const { createSSRApp, h, nextTick } = await import('vue')
-const { renderToString } = await import('vue/server-renderer')
-const {
-  InsightBarList, InsightBreakdownTable, InsightChart, InsightSparkline, InsightStat,
-} = await import('insight-ts/vue/ui')
-const style = await Bun.file(fileURLToPath(import.meta.resolve('insight-ts/vue/ui/style.css'))).text()
-if (!style.includes('--insight-chart-6:') || style.includes(':where(\\n')) throw new Error('Packed Vue CSS export is missing or unminified')
-const data = {
-  aggregate: { visits: 12 },
-  meta: {
-    quality: { sampled: true, sampleRate: 0.5 },
-    queriedAt: '2026-08-28T00:00:00.000Z',
-    temporal: { grain: 'day' },
-  },
-  rows: [
-    { dimensions: { country: 'JP' }, time: '2026-08-26T00:00:00.000Z', values: { visits: 9 } },
-    { dimensions: { country: 'US' }, time: '2026-08-31T00:00:00.000Z', values: { visits: 12 } },
-  ],
-} as const
-const Root = () => h('main', [
-  h(InsightStat, { data }),
-  h(InsightChart, { data }),
-  h(InsightChart, { data, type: 'area' }),
-  h(InsightChart, { data, type: 'bar' }),
-  h(InsightSparkline, { data }),
-  h(InsightBarList, { data, dimension: 'country' }),
-  h(InsightBreakdownTable, { data }),
-])
-const html = await renderToString(createSSRApp(Root))
-if ((html.match(/<svg/g) ?? []).length !== 4 || !html.includes('insight-chart__data insight-sr-only') || !html.includes('50% sampling')) throw new Error('Packed Vue SSR failed')
-const container = document.createElement('div'); container.innerHTML = html; document.body.append(container)
-const warnings: unknown[][] = []; const warn = console.warn; console.warn = (...args) => warnings.push(args)
-const app = createSSRApp(Root); app.mount(container); await nextTick(); console.warn = warn
-if (container.querySelectorAll('svg').length !== 4 || warnings.some(([message]) => String(message).includes('Hydration'))) {
-  throw new Error('Packed Vue hydration failed')
-}
-app.unmount(); browser.close()
+        dependencies,
+        files: {
+            'app.vue': `<script setup lang="ts">
+const insight = useInsightBrowser()
+onMounted(() => insight.track('deploy'))
+</script>
+
+<template><main>Packed Nuxt</main></template>
 `,
+            'nuxt.config.ts': `export default defineNuxtConfig({
+  insight: { browser: { scope: 'web' }, history: { scopes: ['analytics'], sync: { days: 3 } } },
+  modules: ['insight-ts/nuxt'],
+  nitro: { ${storage}: { insight: { driver: 'memory' } } },
+${nitro === 3 ? "  server: { builder: '@nuxt/nitro-v3-server' },\n" : ''}})
+`,
+            'server/api/state.get.ts': `import { defineHandler } from 'nuxt/server'
+import { delivered, executions } from '../insight.config'
+
+export default defineHandler(() => ({ delivered, executions }))
+`,
+            'server/api/sync.post.ts': `import { defineHandler } from 'nuxt/server'
+import { runTask } from '${nitro === 3 ? 'nitro/task' : 'nitropack/runtime'}'
+
+export default defineHandler(async (event) => {
+  const { result } = await runTask('insight:history:sync', { payload: await event.req.json() })
+  return result
+})
+`,
+            'server/api/traffic.get.ts': `import { defineHandler } from 'nuxt/server'
+
+const time = { from: '2026-08-01T00:00:00Z', to: '2026-08-04T00:00:00Z' }
+
+export default defineHandler(async () => {
+  const insight = useInsight()
+  const result = await insight.scope('analytics').metrics({ metrics: ['requests'], time })
+  const requests: number | null | undefined = result.aggregate.requests
+  // @ts-expect-error the generated client knows the configured Metrics
+  void (() => insight.scope('analytics').metrics({ metrics: ['missing'], time }))
+  // @ts-expect-error the generated client knows the configured Scopes
+  void (() => insight.scope('missing'))
+  const sync: (range: typeof time) => Promise<{ fetched: number; skipped: number }> = (range) =>
+    insight.history.sync({ range })
+  void sync
+  return { quality: result.meta.quality, requests }
+})
+`,
+            'server/insight.config.ts': `import { defineInsightConfig, defineProvider, type Event } from 'insight-ts'
+import { defineMetricAdapter } from 'insight-ts/metrics'
+
+const day = 86_400_000
+export const delivered: Event[] = []
+export const executions: string[] = []
+
+export default defineInsightConfig({
+  events: { deploy: true },
+  scopes: {
+    analytics: [defineProvider({
+      adapters: {
+        traffic: defineMetricAdapter({
+          execute(query) {
+            executions.push(query.time.from)
+            const points: { time: string; values: { requests: number } }[] = []
+            for (let time = Date.parse(query.time.from); time < Date.parse(query.time.to); time += day) {
+              points.push({ time: new Date(time).toISOString(), values: { requests: new Date(time).getUTCDate() } })
+            }
+            return { points, values: { requests: points.reduce((sum, point) => sum + point.values.requests, 0) } }
+          },
+          history: {},
+          metrics: { requests: { aggregation: 'sum' } },
+        }),
+      },
+      id: 'analytics',
+    })],
+    web: [defineProvider({ events: { track: (event) => void delivered.push(event) }, id: 'web' })],
+  },
+})
+`,
+        },
+        name,
+        nuxt: nitro,
     }
 }
 
@@ -191,37 +257,27 @@ async function verifyConsumer(consumer: Consumer, tarball: string): Promise<void
     const directory = join(root, consumer.name)
     const temporary = join(directory, 'tmp')
     await mkdir(temporary, { recursive: true })
-    await Bun.write(
-        join(directory, 'package.json'),
-        JSON.stringify({ name: consumer.name, private: true, type: 'module' }),
-    )
-    const env = {
-        ...process.env,
-        BUN_TMPDIR: temporary,
-        TEMP: temporary,
-        TMP: temporary,
-        TMPDIR: temporary,
-    }
-    await run(
-        [
-            process.execPath,
-            'add',
-            tarball,
-            '@types/bun@1.4.1',
-            'typescript@6.0.3',
-            ...(consumer.dependencies ?? []),
-            '--backend=copyfile',
-            '--cache-dir',
-            cache,
-            '--ignore-scripts',
-        ],
+    const env = tempEnv(temporary)
+    await installConsumer({
+        cache,
+        dependencies: ['@types/bun@1.4.5', ...consumer.dependencies],
         directory,
         env,
-    )
+        name: consumer.name,
+        tarball,
+    })
     for (const dependency of consumer.forbiddenDependencies ?? []) {
         if (await exists(join(directory, 'node_modules', dependency))) {
             throw new Error(`${consumer.name} unexpectedly installed ${dependency}`)
         }
+    }
+    for (const [file, source] of Object.entries(consumer.files)) {
+        await mkdir(dirname(join(directory, file)), { recursive: true })
+        await Bun.write(join(directory, file), source)
+    }
+    if (consumer.nuxt) {
+        await verifyNuxt(directory, env)
+        return
     }
     await Bun.write(
         join(directory, 'tsconfig.json'),
@@ -239,47 +295,96 @@ async function verifyConsumer(consumer: Consumer, tarball: string): Promise<void
             include: ['verify.ts'],
         }),
     )
-    await Bun.write(join(directory, 'verify.ts'), consumer.source)
     await run([process.execPath, 'x', 'tsc', '--noEmit'], directory, env)
-    let runtimeFailure: string | undefined
-    try {
-        await run([process.execPath, 'run', 'verify.ts'], directory, env)
-    } catch (error) {
-        runtimeFailure = error instanceof Error ? error.message : JSON.stringify(error)
-    }
-    if (consumer.runtimeError) {
-        if (!runtimeFailure?.includes(consumer.runtimeError)) {
-            throw new Error(`Expected runtime error containing ${consumer.runtimeError}`)
-        }
-        return
-    }
-    if (runtimeFailure) throw new Error(runtimeFailure)
+    await run([process.execPath, 'run', 'verify.ts'], directory, env)
+}
 
-    if (consumer.nuxt) {
-        await Bun.write(
-            join(directory, 'nuxt.config.ts'),
-            "export default defineNuxtConfig({ modules: ['insight-ts/nuxt'] })\n",
+async function verifyNuxt(directory: string, env: Record<string, string | undefined>) {
+    await run([process.execPath, 'x', 'nuxt', 'build'], directory, {
+        ...env,
+        NITRO_PRESET: 'node_server',
+    })
+    await run(
+        [process.execPath, 'x', 'tsc', '--noEmit', '-p', '.nuxt/tsconfig.server.json'],
+        directory,
+        env,
+    )
+    const port = await freePort()
+    const server = Bun.spawn(['node', join(directory, '.output', 'server', 'index.mjs')], {
+        cwd: directory,
+        env: { ...env, NITRO_HOST: '127.0.0.1', NITRO_PORT: String(port) },
+        stderr: 'pipe',
+        stdout: 'ignore',
+    })
+    const request = (path: string, body?: unknown) =>
+        fetch(
+            `http://127.0.0.1:${port}${path}`,
+            body === undefined
+                ? {}
+                : {
+                      body: JSON.stringify(body),
+                      headers: { 'content-type': 'application/json' },
+                      method: 'POST',
+                  },
         )
-        await Bun.write(join(directory, 'app.vue'), '<template><main>Packed Nuxt</main></template>')
-        await run([process.execPath, 'x', 'nuxt', 'build'], directory, env)
-        if (
-            !(await exists(join(directory, '.output', 'server', 'index.mjs'))) ||
-            !(await exists(join(directory, '.nuxt', 'insight', 'server.mjs')))
-        ) {
-            throw new Error('Packed Nuxt production build failed')
+    try {
+        await ready(() => request('/'))
+        const range = { from: '2026-08-01T00:00:00Z', to: '2026-08-04T00:00:00Z' }
+        const relay = await request('/api/_insight/events', { events: [{ name: 'deploy' }] })
+        const sync = await (await request('/api/sync', { range })).json()
+        const traffic = await (await request('/api/traffic')).json()
+        const state = await (await request('/api/state')).json()
+        const expected = {
+            relay: 204,
+            state: { delivered: ['deploy:client'], executions: ['2026-08-01T00:00:00.000Z'] },
+            sync: { fetched: 1, skipped: 0 },
+            traffic: { quality: { source: 'history' }, requests: 6 },
         }
+        const actual = {
+            relay: relay.status,
+            state: {
+                delivered: state.delivered.map(
+                    (event: { name: string; origin: string }) => `${event.name}:${event.origin}`,
+                ),
+                executions: state.executions,
+            },
+            sync,
+            traffic,
+        }
+        if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+            throw new Error(`Packed Nuxt server failed: ${JSON.stringify(actual)}`)
+        }
+    } finally {
+        server.kill()
+        await server.exited
     }
 }
 
-async function run(command: readonly string[], cwd: string, env = process.env): Promise<string> {
-    const child = Bun.spawn([...command], { cwd, env, stderr: 'pipe', stdout: 'pipe' })
-    const [code, stderr, stdout] = await Promise.all([
-        child.exited,
-        new Response(child.stderr).text(),
-        new Response(child.stdout).text(),
-    ])
-    if (code !== 0) throw new Error(`${command.join(' ')} failed\n${stderr || stdout}`)
-    return stdout
+async function ready(probe: () => Promise<Response>): Promise<void> {
+    for (let attempt = 0; attempt < 150; attempt += 1) {
+        try {
+            await probe()
+            return
+        } catch {
+            await Bun.sleep(100)
+        }
+    }
+    throw new Error('The packed Nuxt server did not start')
+}
+
+function freePort(): Promise<number> {
+    return new Promise((resolve, reject) => {
+        const server = createServer()
+        server.once('error', reject)
+        server.listen(0, '127.0.0.1', () => {
+            const address = server.address()
+            server.close(() =>
+                typeof address === 'object' && address
+                    ? resolve(address.port)
+                    : reject(new Error('No port')),
+            )
+        })
+    })
 }
 
 async function exists(path: string): Promise<boolean> {

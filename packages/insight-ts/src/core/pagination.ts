@@ -1,101 +1,88 @@
-import { InsightError } from './errors.ts'
+import { invalidQuery } from './errors.ts'
+import { textEncoder, toHex, utf8Decoder } from './shared.ts'
 import type { InsightCursor } from './types.ts'
 
+/**
+ * A continuation cursor carries only the Provider's native position and a hash that binds it to
+ * one Scope, capability, normalized query, and adapter. The application always sends the query
+ * again with the cursor, so a cursor never selects or changes a query.
+ */
 export interface Continuation {
     binding: string
-    capability: string
     nativeCursor: string
-    query: object
-    queryKey: string
-    scope: string
 }
 
-export const encodeContinuation = (continuation: Continuation): InsightCursor => {
-    let json: string
-    try {
-        json = JSON.stringify({ ...continuation, version: 2 })
-    } catch {
-        throw new InsightError('UNSUPPORTED_OPERATION', 'Pagination query is not serializable')
-    }
-    const bytes = new TextEncoder().encode(json)
-    let binary = ''
-    for (const byte of bytes) binary += String.fromCharCode(byte)
-    const cursor = `${cursorPrefix}${btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')}`
-    if (cursor.length > maximumCursorLength) {
-        throw new InsightError('UNSUPPORTED_OPERATION', 'Pagination continuation is too large')
+const prefix = 'insight:v3:'
+const maximumLength = 4096
+
+export const encodeCursor = (continuation: Continuation): InsightCursor => {
+    const cursor = `${prefix}${base64url(JSON.stringify([continuation.binding, continuation.nativeCursor]))}`
+    if (cursor.length > maximumLength) {
+        throw invalidQuery('The Provider returned a continuation that is too large')
     }
     return cursor
 }
 
-export const decodeContinuation = (cursor: unknown): Continuation => {
-    if (
-        typeof cursor !== 'string' ||
-        !cursor.startsWith(cursorPrefix) ||
-        cursor.length > maximumCursorLength
-    ) {
-        throw invalidContinuation()
+export const decodeCursor = (cursor: unknown): Continuation => {
+    if (typeof cursor !== 'string' || !cursor.startsWith(prefix) || cursor.length > maximumLength) {
+        throw invalidCursor()
     }
     try {
-        const encoded = cursor.slice(cursorPrefix.length).replaceAll('-', '+').replaceAll('_', '/')
-        const binary = atob(encoded.padEnd(Math.ceil(encoded.length / 4) * 4, '='))
-        const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0))
-        const value = requireRecord(
-            JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)),
-        )
-        const query = requireRecord(value.query)
+        const value: unknown = JSON.parse(fromBase64url(cursor.slice(prefix.length)))
         if (
-            value.version !== 2 ||
-            !nonEmptyString(value.binding) ||
-            !nonEmptyString(value.capability) ||
-            !nonEmptyString(value.nativeCursor) ||
-            typeof value.queryKey !== 'string' ||
-            !nonEmptyString(value.scope)
+            Array.isArray(value) &&
+            value.length === 2 &&
+            typeof value[0] === 'string' &&
+            typeof value[1] === 'string' &&
+            value[1].length > 0
         ) {
-            throw invalidContinuation()
+            return { binding: value[0], nativeCursor: value[1] }
         }
-        return {
-            binding: value.binding,
-            capability: value.capability,
-            nativeCursor: value.nativeCursor,
-            query,
-            queryKey: value.queryKey,
-            scope: value.scope,
-        }
-    } catch (error) {
-        if (error instanceof InsightError) throw error
-        throw invalidContinuation()
-    }
+    } catch {}
+    throw invalidCursor()
 }
 
+export const cursorBinding = async (parts: readonly string[]): Promise<string> => {
+    const digest = await crypto.subtle.digest('SHA-256', textEncoder.encode(parts.join('\0')))
+    return toHex(new Uint8Array(digest, 0, 16))
+}
+
+export const invalidCursor = () =>
+    invalidQuery('The cursor does not belong to this query; send the same query with its cursor')
+
 export const mergePage = <T>(options: {
-    compare(left: T, right: T): number
-    id(value: T): string
+    compare: (left: T, right: T) => number
+    id: (value: T) => string
     limit?: number
     pages: readonly (readonly T[])[]
 }): readonly T[] => {
+    const sorted = (options.pages.length === 1 ? options.pages[0]! : options.pages.flat()).toSorted(
+        options.compare,
+    )
+    const limit = options.limit ?? sorted.length
     const seen = new Set<string>()
-    return options.pages
-        .flat()
-        .toSorted((left, right) => options.compare(left, right))
-        .filter((value) => {
-            const id = options.id(value)
-            if (seen.has(id)) return false
+    const result: T[] = []
+    for (const value of sorted) {
+        if (result.length >= limit) break
+        const id = options.id(value)
+        if (!seen.has(id)) {
             seen.add(id)
-            return true
-        })
-        .slice(0, options.limit)
+            result.push(value)
+        }
+    }
+    return result
 }
 
-export const invalidContinuation = (): InsightError =>
-    new InsightError('INVALID_QUERY', 'Invalid or mismatched Insight continuation')
+const base64url = (value: string): string =>
+    btoa(String.fromCharCode(...textEncoder.encode(value)))
+        .replaceAll('+', '-')
+        .replaceAll('/', '_')
+        .replace(/=+$/, '')
 
-const cursorPrefix = 'insight:v2:'
-const maximumCursorLength = 64 * 1024
-const nonEmptyString = (value: unknown): value is string =>
-    typeof value === 'string' && value.length > 0
-const requireRecord = (value: unknown): Record<string, unknown> => {
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-        throw invalidContinuation()
-    }
-    return Object.fromEntries(Object.entries(value))
+const fromBase64url = (value: string): string => {
+    const encoded = value.replaceAll('-', '+').replaceAll('_', '/')
+    const binary = atob(encoded.padEnd(Math.ceil(encoded.length / 4) * 4, '='))
+    const bytes = new Uint8Array(binary.length)
+    for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
+    return utf8Decoder.decode(bytes)
 }

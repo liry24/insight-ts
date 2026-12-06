@@ -1,18 +1,16 @@
-# Test responsibilities
+# Test suite notes
 
-Tests are executable product contracts. A pure internal rewrite must not require changes to
-Contract, Conformance, Protocol, Types, or Consumer checks.
+Tests act as executable product contracts: an internal refactor must not force edits to `contract.*.test.ts`, `protocol.*.test.ts`, `types.public.ts`, or `scripts/test-consumers.ts` unless a public contract changed intentionally.
 
-| Prefix or location          | Responsibility                                      |
-| --------------------------- | --------------------------------------------------- |
-| `contract.*.test.ts`        | Public runtime behavior                             |
-| `conformance.*.test.ts`     | Reusable extension-contract behavior                |
-| `protocol.*.test.ts`        | Canonical ↔ Provider-native mappings                |
-| `types.*.ts`                | Public TypeScript contracts; checked by `typecheck` |
-| `integration.*.test.ts`     | Cross-feature and framework behavior                |
-| `internal.*.test.ts`        | Implementation and architecture boundaries          |
-| `scripts/test-consumers.ts` | Packed package behavior and emitted types           |
-| `benchmark/*.bench.ts`      | Performance and regression measurement              |
+- **Assert behavior, not source shape.** Verify returned values, `InsightError` / `ProviderError` codes, I/O counts, and deterministic outputs using fixtures and an injected clock (`createInsight({ now })`).
+- **Suite layout.** By file prefix: `contract.*` (public runtime semantics), `protocol.*` (Provider request/response mapping), `types.public.ts` (type inference checked by `typecheck`), `integration.*` (History KV, browser relay, OTel, Nuxt build), `internal.*` (module boundaries & retry mechanics), `benchmark/*.bench.ts` (hot paths).
+- **Build prerequisite.** `integration.nuxt.test.ts` and `scripts/test-consumers.ts` consume the built `packages/insight-ts/dist/` package—run `bun run build:sdk` first. You can filter consumer checks by name (e.g., `bun packages/insight-ts/scripts/test-consumers.ts core-ts7 nuxt-nitro3`).
 
-Live Provider checks require credentials and belong in an explicit opt-in workflow, not the normal
-test command. Deterministic fixtures are the default for Protocol tests.
+## Live Provider checks
+
+`live.providers.test.ts` is excluded from `bun run test` by `vitest.config.ts` and runs only via `INSIGHT_LIVE=1` (`bun run test:live`), skipping Providers whose env vars (see `.github/workflows/live.yml` and `live.providers.test.ts`) are unset. In CI, Search Console authenticates via GitHub OIDC Workload Identity Federation without static keys:
+
+1. Enable Search Console and IAM Service Account Credentials APIs on the GCP project.
+2. Create a keyless service account and add it to the Search Console property as a Restricted user.
+3. Configure a GitHub OIDC Workload Identity Pool (`https://token.actions.githubusercontent.com`) restricted to this repo, granting `roles/iam.workloadIdentityUser` for subject `principal://iam.googleapis.com/projects/<number>/locations/global/workloadIdentityPools/<pool>/subject/repo:liry24/insight-ts:environment:live`.
+4. Populate `GOOGLE_WORKLOAD_IDENTITY_PROVIDER` and `GOOGLE_SERVICE_ACCOUNT` in the protected `live` environment.

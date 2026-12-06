@@ -1,12 +1,14 @@
-/* eslint-disable no-await-in-loop -- fixtures build sequentially to keep peak memory bounded */
+/* oxlint-disable no-await-in-loop -- fixtures build sequentially to keep peak memory bounded */
 
+import { existsSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { gzipSync } from 'node:zlib'
 
-import Vue from 'unplugin-vue/vite'
 import { build } from 'vite'
+
+import { bunCache, installConsumer, packTarball, run, tempEnv } from './shared/pack.ts'
 
 interface BundleMeasurement {
     gzip: number
@@ -35,79 +37,47 @@ if (cliArguments[0] === '--compare') {
 async function measure(packageRoot: string): Promise<BundleReport> {
     const root = await mkdtemp(join(tmpdir(), 'insight-ts-bundles-'))
     try {
-        const packed = await run(
-            [process.execPath, 'pm', 'pack', '--destination', root, '--ignore-scripts', '--quiet'],
-            packageRoot,
-        )
-        const filename = basename(packed.trim())
-        if (!filename.endsWith('.tgz')) throw new Error('bun pm pack did not report a tarball')
-
+        const tarball = await packTarball(packageRoot, root)
         const consumer = join(root, 'consumer')
         const temporary = join(root, 'tmp')
-        await mkdir(consumer, { recursive: true })
         await mkdir(temporary, { recursive: true })
+        const env = tempEnv(temporary)
+        await installConsumer({
+            cache: bunCache(),
+            dependencies: ['nuxt@4.7.1', '@opentelemetry/api@1.9.1'],
+            directory: consumer,
+            env,
+            name: 'insight-ts-bundle-consumer',
+            tarball,
+        })
         await cp(join(packageRoot, 'test', 'fixtures', 'bundle'), join(consumer, 'fixtures'), {
             recursive: true,
         })
-        await Bun.write(
-            join(consumer, 'package.json'),
-            JSON.stringify({ name: 'insight-ts-bundle-consumer', private: true, type: 'module' }),
-        )
-        const cache = new TextDecoder()
-            .decode(Bun.spawnSync([process.execPath, 'pm', 'cache']).stdout)
-            .trim()
-        const env = {
-            ...process.env,
-            BUN_TMPDIR: temporary,
-            TEMP: temporary,
-            TMP: temporary,
-            TMPDIR: temporary,
-        }
-        await run(
-            [
-                process.execPath,
-                'add',
-                join(root, filename),
-                '@tanstack/charts@0.16.0',
-                'd3-shape@3.2.0',
-                'nuxt@4.5.2',
-                'vue@3.5.42',
-                '--backend=copyfile',
-                '--cache-dir',
-                cache,
-                '--ignore-scripts',
-            ],
-            consumer,
-            env,
-        )
 
+        // Measuring an older base skips fixtures it does not have.
         const entries = [
-            'core.ts',
-            'browser.ts',
-            'metrics.ts',
-            'history.ts',
-            'ui-core.ts',
-            'vue.ts',
-            'vue-lite.ts',
-            'vue-cartesian.ts',
-            'vue-full.ts',
-        ]
+            'core',
+            'browser',
+            'metrics',
+            'logs',
+            'traces',
+            'history',
+            'cloudflare',
+            'google-search-console',
+            'opentelemetry',
+        ].filter((name) => existsSync(join(consumer, 'fixtures', `${name}.ts`)))
+        const checkInvariants = !cliArguments.includes('--no-invariants')
         const results: BundleMeasurement[] = []
         const modules = new Map<string, readonly string[]>()
-        const styles = new Map<string, string>()
-        for (const entry of entries) {
-            const name = entry.replace(/\.(?:ts|vue)$/, '')
+        for (const name of entries) {
             const built = await build({
                 build: {
-                    cssCodeSplit: false,
-                    minify: 'esbuild',
-                    rollupOptions: { input: join(consumer, 'fixtures', entry) },
+                    rollupOptions: { input: join(consumer, 'fixtures', `${name}.ts`) },
                     target: 'es2022',
                     write: false,
                 },
                 configFile: false,
                 logLevel: 'error',
-                plugins: [Vue()],
                 root: consumer,
             })
             if (!Array.isArray(built) && 'close' in built) {
@@ -116,59 +86,48 @@ async function measure(packageRoot: string): Promise<BundleReport> {
             const outputs = (Array.isArray(built) ? built : [built]).flatMap(
                 (result) => result.output,
             )
-            const files = outputs.flatMap((file) => {
-                if ('code' in file) return [Buffer.from(file.code)]
-                if (!/\.(?:css|js)$/.test(file.fileName)) return []
-                return [
-                    typeof file.source === 'string'
-                        ? Buffer.from(file.source)
-                        : Buffer.from(file.source),
-                ]
-            })
-            results.push(size(name, files))
+            results.push(
+                size(
+                    name,
+                    outputs.flatMap((file) => ('code' in file ? [Buffer.from(file.code)] : [])),
+                ),
+            )
             modules.set(
                 name,
                 outputs.flatMap((file) => ('modules' in file ? Object.keys(file.modules) : [])),
             )
-            styles.set(
-                name,
-                outputs
-                    .flatMap((file) =>
-                        !('code' in file) && file.fileName.endsWith('.css')
-                            ? [
-                                  typeof file.source === 'string'
-                                      ? file.source
-                                      : Buffer.from(file.source).toString(),
-                              ]
-                            : [],
-                    )
-                    .join('\n'),
-            )
         }
 
-        assertExcludes(
-            modules,
-            ['core', 'browser', 'metrics', 'history', 'ui-core'],
-            [
-                '/node_modules/vue/',
-                '/node_modules/@tanstack/charts/',
-                '/node_modules/d3-shape/',
-                '/dist/vue-ui.js',
-            ],
-        )
-        assertExcludes(
-            modules,
-            ['vue'],
-            ['/node_modules/@tanstack/charts/', '/node_modules/d3-shape/', '/dist/vue-ui.js'],
-        )
-        assertExcludes(
-            modules,
-            ['vue-lite'],
-            ['/node_modules/@tanstack/charts/', '/node_modules/d3-shape/'],
-        )
-        assertIncludes(modules, ['vue-cartesian', 'vue-full'], '/node_modules/@tanstack/charts/')
-        if ((styles.get('vue-full')?.match(/--insight-chart-6:/g) ?? []).length !== 1) {
-            throw new Error('Automatic and explicit Vue UI style imports emitted duplicate CSS')
+        if (checkInvariants) {
+            const frameworks = ['/node_modules/nuxt/', '/node_modules/@opentelemetry/']
+            assertExcludes(
+                modules,
+                entries.filter((name) => name !== 'opentelemetry'),
+                frameworks,
+            )
+            assertExcludes(
+                modules,
+                ['core'],
+                [
+                    '/dist/metrics.js',
+                    '/dist/logs.js',
+                    '/dist/traces.js',
+                    '/dist/history.js',
+                    '/dist/cloudflare.js',
+                    '/dist/google-search-console.js',
+                ],
+            )
+            assertExcludes(
+                modules,
+                ['browser'],
+                ['/dist/index.js', '/dist/history.js', '/dist/metrics.js'],
+            )
+            assertExcludes(
+                modules,
+                ['core', 'metrics', 'logs', 'traces', 'history'],
+                ['/dist/cloudflare.js', '/dist/google-search-console.js'],
+            )
+            assertExcludes(modules, ['cloudflare'], ['/dist/logs.js', '/dist/traces.js'])
         }
 
         const nuxt = join(consumer, 'fixtures', 'nuxt')
@@ -176,10 +135,20 @@ async function measure(packageRoot: string): Promise<BundleReport> {
             ...env,
             NITRO_PRESET: 'node_server',
         })
-        const generated = await readText([join(nuxt, '.nuxt'), join(nuxt, '.output')])
-        for (const forbidden of ['@tanstack/charts', 'InsightChart', '--insight-chart-1']) {
-            if (generated.includes(forbidden)) {
-                throw new Error(`Nuxt module-only consumer contains Vue UI marker ${forbidden}`)
+        const client = await readText([join(nuxt, '.output', 'public')])
+        const server = await readText([join(nuxt, '.output', 'server')])
+        if (checkInvariants) {
+            for (const marker of [
+                'insight.event.track',
+                'history:v5',
+                'server-only-bundle-fixture',
+            ]) {
+                if (client.includes(marker)) {
+                    throw new Error(`Nuxt client bundle contains server marker ${marker}`)
+                }
+            }
+            if (server.includes('history:v5')) {
+                throw new Error('Nuxt server bundle contains History without History configured')
             }
         }
         const strip = [...allForms(consumer), ...allForms('node_modules/.cache/nuxt/')]
@@ -190,12 +159,12 @@ async function measure(packageRoot: string): Promise<BundleReport> {
 
         return {
             invariants: [
-                'Core, Browser, Metrics, History, and UI Core exclude Vue and chart code',
-                'Vue integration excludes Vue UI and chart code',
-                'Lightweight Vue UI excludes chart dependencies',
-                'Cartesian and full Vue UI include the chart renderer',
-                'Automatic and explicit Vue UI style imports share one stylesheet',
-                'Nuxt module-only consumer excludes Vue UI client code',
+                'Non-integration entries exclude Nuxt and OpenTelemetry',
+                'Core excludes Metrics, Logs, Traces, History, and Providers',
+                'Browser excludes server Core, History, and Metric contracts',
+                'Cloudflare Web Analytics excludes Logs and Traces',
+                'Nuxt client bundle excludes server Core, History, and server config',
+                'Nuxt server bundle excludes History unless History is configured',
             ],
             results,
             version: 1,
@@ -238,18 +207,6 @@ function assertExcludes(
             if (graph.includes(dependency)) {
                 throw new Error(`${entry} consumer includes forbidden dependency ${dependency}`)
             }
-        }
-    }
-}
-
-function assertIncludes(
-    modules: ReadonlyMap<string, readonly string[]>,
-    entries: readonly string[],
-    expected: string,
-): void {
-    for (const entry of entries) {
-        if (!normalize(modules.get(entry) ?? []).includes(expected)) {
-            throw new Error(`${entry} consumer did not include expected dependency ${expected}`)
         }
     }
 }
@@ -303,21 +260,6 @@ function delta(base: number, head: number): string {
     const percent =
         base === 0 ? '' : ` (${change > 0 ? '+' : ''}${((change / base) * 100).toFixed(1)}%)`
     return `${change > 0 ? '+' : '-'}${formatted}${percent}`
-}
-
-async function run(
-    command: readonly string[],
-    cwd: string,
-    env: Readonly<Record<string, string | undefined>> = process.env,
-): Promise<string> {
-    const child = Bun.spawn([...command], { cwd, env, stderr: 'pipe', stdout: 'pipe' })
-    const [code, stderr, stdout] = await Promise.all([
-        child.exited,
-        new Response(child.stderr).text(),
-        new Response(child.stdout).text(),
-    ])
-    if (code !== 0) throw new Error(`${command.join(' ')} failed\n${stderr || stdout}`)
-    return stdout
 }
 
 function option(name: string): string | undefined {

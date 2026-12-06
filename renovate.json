@@ -14,7 +14,7 @@
     "updateNotScheduled": true,
     "ignoreScripts": true,
     "constraints": {
-        "bun": "1.4.2"
+        "bun": "1.4.5"
     },
     "lockFileMaintenance": {
         "enabled": false
@@ -78,31 +78,13 @@
         },
         {
             "description": "Keep Nuxt framework packages together",
-            "matchPackageNames": ["nuxt", "@nuxt/kit", "@nuxt/schema", "@nuxt/vite-builder"],
+            "matchPackageNames": ["nuxt"],
             "groupName": "Nuxt framework"
         },
         {
-            "description": "Keep Vue and compiler packages together",
-            "matchPackageNames": ["vue", "/^@vue\\//"],
-            "groupName": "Vue and compiler"
-        },
-        {
-            "description": "Keep Vite+ core, Vite+ and Vitest together",
-            "matchPackageNames": [
-                "vite",
-                "vite-plus",
-                "@voidzero-dev/vite-plus-core",
-                "vitest",
-                "/^@vitest\\//"
-            ],
+            "description": "Keep Vite and Vitest together",
+            "matchPackageNames": ["vite", "vitest"],
             "groupName": "Vite and test tooling"
-        },
-        {
-            "description": "Preserve the existing prerelease series",
-            "matchDepNames": ["vue-compiler-36"],
-            "matchCurrentValue": "3.6.0-rc.7",
-            "allowedVersions": "/^3\\.6\\.\\d+-rc(?:[.\\d-]|$)/",
-            "dependencyDashboardApproval": true
         }
     ]
 }

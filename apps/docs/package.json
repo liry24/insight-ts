@@ -3,26 +3,20 @@
     "private": true,
     "type": "module",
     "scripts": {
-        "postinstall": "bun run --cwd ../.. build:sdk && nuxt prepare",
         "build": "nuxt build",
         "dev": "nuxt dev",
         "generate": "nuxt generate",
-        "test": "bun test",
-        "typecheck": "nuxt typecheck"
+        "typecheck": "nuxt prepare && nuxt typecheck"
     },
     "dependencies": {
-        "@internationalized/date": "^3.12.4",
-        "@nuxt/ui": "^4.11.0",
-        "@vueuse/nuxt": "14.4.0",
-        "docus": "^5.13.0",
-        "insight-ts": "workspace:*",
-        "nuxt": "^4.5.2",
-        "tailwindcss": "^4.3.3",
-        "ufo": "^1.6.4"
+        "@nuxt/ui": "^4.13.1",
+        "docus": "^5.15.1",
+        "nuxt": "^4.7.1",
+        "tailwindcss": "^4.3.5"
     },
     "devDependencies": {
         "typescript": "6.0.3",
-        "vue-tsc": "^3.3.11",
-        "wrangler": "^4.129.0"
+        "vue-tsc": "^3.3.14",
+        "wrangler": "^4.171.0"
     }
 }

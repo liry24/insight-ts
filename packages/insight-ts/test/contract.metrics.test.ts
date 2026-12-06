@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import { createInsight, defineProvider } from '../src/core/index.ts'
+import { createInsight, defineProvider, InsightError } from '../src/core/index.ts'
 import { defineMetricAdapter, type MetricAdapterOutput } from '../src/metrics/index.ts'
 
 const time = {
@@ -126,28 +126,45 @@ describe('Metrics contract', () => {
         ])
     })
 
-    it('normalizes equivalent filters and rejects unsupported Metrics before I/O', async () => {
+    it('normalizes equivalent filters and rejects invalid filters and metrics before I/O', async () => {
         const execute = vi.fn<() => { values: { requests: number } }>(() => ({
             values: { requests: 1 },
         }))
         const adapter = defineMetricAdapter({
-            dimensions: { country: 'string' },
+            dimensions: {
+                country: { operators: ['eq', 'in'], type: 'string' },
+                latency: { operators: ['gt'], type: 'number' },
+            },
             execute,
             metrics: { requests: {} },
         })
         expect(
-            adapter.key(
-                adapter.normalize({ metrics: ['requests'], time, where: { country: 'JP' } }),
+            adapter.contract.key(
+                adapter.contract.normalize(
+                    { metrics: ['requests'], time, where: { country: 'JP' } },
+                    [adapter],
+                ),
             ),
         ).toBe(
-            adapter.key(
-                adapter.normalize({
-                    metrics: ['requests'],
-                    time,
-                    where: { country: { eq: 'JP' } },
-                }),
+            adapter.contract.key(
+                adapter.contract.normalize(
+                    { metrics: ['requests'], time, where: { country: { eq: 'JP' } } },
+                    [adapter],
+                ),
             ),
         )
+        expect(() =>
+            adapter.contract.normalize(
+                { metrics: ['requests'], time, where: { country: { gt: 10 } } },
+                [adapter],
+            ),
+        ).toThrow(InsightError)
+        expect(() =>
+            adapter.contract.normalize(
+                { metrics: ['requests'], time, where: { latency: { gt: 'slow' } } },
+                [adapter],
+            ),
+        ).toThrow(InsightError)
         const insight = createInsight({
             providers: [defineProvider({ adapters: { usage: adapter }, id: 'app' })],
         })
@@ -169,4 +186,83 @@ describe('Metrics contract', () => {
         ).rejects.toMatchObject({ code: 'INVALID_QUERY' })
         expect(execute).not.toHaveBeenCalled()
     })
+
+    it('rejects timestamps without an explicit offset before I/O', async () => {
+        const execute = vi.fn<() => { values: { requests: number } }>(() => ({
+            values: { requests: 1 },
+        }))
+        const insight = createInsight({
+            providers: [
+                defineProvider({
+                    adapters: {
+                        usage: defineMetricAdapter({ execute, metrics: { requests: {} } }),
+                    },
+                    id: 'app',
+                }),
+            ],
+        })
+
+        await Promise.all(
+            [
+                { from: '2026-08-01', to: '2026-08-02' },
+                { from: '2026-08-01T00:00:00', to: '2026-08-02T00:00:00' },
+                { from: '2026-08-02T00:00:00Z', to: '2026-08-01T00:00:00Z' },
+            ].map((range) =>
+                expect(
+                    insight.metrics({ metrics: ['requests'], time: range }),
+                ).rejects.toMatchObject({
+                    code: 'INVALID_QUERY',
+                }),
+            ),
+        )
+        expect(execute).not.toHaveBeenCalled()
+    })
+
+    it('applies the row limit after merging adapters', async () => {
+        const insight = createInsight({
+            providers: [
+                defineProvider({
+                    adapters: {
+                        traffic: defineMetricAdapter({
+                            execute: () => ({
+                                points: [hourPoint(1, 'requests'), hourPoint(3, 'requests')],
+                            }),
+                            metrics: { requests: {} },
+                        }),
+                    },
+                    id: 'traffic',
+                }),
+                defineProvider({
+                    adapters: {
+                        errors: defineMetricAdapter({
+                            execute: () => ({
+                                points: [hourPoint(2, 'errors'), hourPoint(4, 'errors')],
+                            }),
+                            metrics: { errors: {} },
+                        }),
+                    },
+                    id: 'errors',
+                }),
+            ],
+        })
+
+        const result = await insight.metrics({
+            limit: 2,
+            metrics: ['requests', 'errors'],
+            projection: 'rows',
+            time: { ...time, grain: 'hour' },
+        })
+
+        expect(result.rows.map((row) => row.time)).toEqual([
+            '2026-08-01T01:00:00.000Z',
+            '2026-08-01T02:00:00.000Z',
+        ])
+        expect(result.rows[0]?.values).toEqual({ errors: null, requests: 1 })
+    })
+})
+
+/** One hourly point on 2026-08-01 whose value equals its hour. */
+const hourPoint = (hour: number, metric: string) => ({
+    time: `2026-08-01T0${hour}:00:00Z`,
+    values: { [metric]: hour },
 })
