@@ -1,13 +1,36 @@
-import { createInsight, defineProvider } from 'insight-ts'
-import { defineMetricAdapter } from 'insight-ts/metrics'
+import {
+    createInsight,
+    defineProvider,
+    type CapabilityAdapterDefinition,
+    type CapabilityContract,
+    type CapabilitySchema,
+} from 'insight-ts'
 
-const adapter = defineMetricAdapter({
-    execute: () => ({ values: { value: 1 } }),
-    metrics: { value: {} },
-})
+const contract: CapabilityContract<'usage', { account: string }> = {
+    key: ({ account }) => account,
+    merge: (_query, [contribution]) => ({ data: contribution?.result.data ?? { spent: 0 } }),
+    name: 'usage',
+    normalize: (input) => ({ account: String(input) }),
+    plan: (query) => query,
+}
+
+const usage: CapabilityAdapterDefinition<
+    'usage',
+    CapabilitySchema<{ account: string }, { spent: number }>,
+    { account: string },
+    { spent: number }
+> = {
+    contract,
+    execute: ({ account }) => ({ data: { spent: account.length } }),
+}
 
 Object.assign(globalThis, {
     __insightBundleFixture: createInsight({
-        providers: [defineProvider({ adapters: { value: adapter }, id: 'fixture' })],
+        providers: [
+            defineProvider({
+                adapters: { usage },
+                id: 'fixture',
+            }),
+        ],
     }),
 })

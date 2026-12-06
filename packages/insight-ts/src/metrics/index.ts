@@ -1,16 +1,23 @@
-import { InsightError } from '../core/errors.ts'
-import { normalizeTimeRange, normalizeTimestamp, type TimeRange } from '../core/time.ts'
+import { InsightError, invalidConfiguration, invalidQuery } from '../core/errors.ts'
+import { compareStrings, isRecord, requireRecord, uniqueStrings } from '../core/shared.ts'
+import {
+    normalizeTimeRange,
+    normalizeTimestamp,
+    utcBucketStart,
+    type TimeRange,
+} from '../core/time.ts'
 import type {
     AdapterExecutionContext,
     CapabilityAdapterDefinition,
     CapabilityContract,
     CapabilityContribution,
     CapabilitySchema,
+    HistoryGrain,
     HistoryMaterializer,
     QueryQuality,
 } from '../core/types.ts'
+import { isTimeZone, isZonedBoundary } from '../core/zoned.ts'
 
-export { normalizeTimeRange }
 export type { TimeRange }
 export type Grain = 'minute' | 'hour' | 'day' | 'week' | 'month' | 'year'
 export type MetricProjection = 'aggregate' | 'both' | 'rows'
@@ -18,25 +25,15 @@ export type DimensionValue = boolean | number | string | null
 export type DimensionValueType = 'boolean' | 'date' | 'datetime' | 'number' | 'string'
 
 export type MetricAggregation =
-    | { kind: 'sum' }
-    | { kind: 'count' }
-    | { kind: 'unique' }
-    | { kind: 'approx-unique' }
-    | { kind: 'mean' }
-    | { kind: 'median' }
-    | { kind: 'min' }
-    | { kind: 'max' }
-    | { kind: 'last' }
+    | 'sum'
+    | 'count'
+    | 'mean'
+    | 'non-additive'
     | { kind: 'percentile'; quantile: number }
     | { denominator: string; kind: 'ratio'; numerator: string }
-    | { id?: string; kind: 'provider-defined' }
-
-export type MetricRollup = 'additive' | 'derived' | 'non-additive' | 'provider-defined'
 
 export interface MetricDefinition {
     aggregation?: MetricAggregation
-    label?: string
-    rollup?: MetricRollup
     unit?: string
 }
 
@@ -61,7 +58,6 @@ export interface DimensionDefinition<
     TType extends DimensionValueType = DimensionValueType,
     TOperator extends WhereOperator = WhereOperator,
 > {
-    label?: string
     operators?: readonly TOperator[]
     type: TType
 }
@@ -169,11 +165,9 @@ export interface NormalizedMetricQuery {
     where?: CanonicalWhere
 }
 
-export type MetricAdapterPoint = MetricPoint
-
 export interface MetricAdapterOutput {
     meta?: MetricMeta
-    points?: readonly MetricAdapterPoint[]
+    points?: readonly MetricPoint[]
     quality?: QueryQuality
     values?: MetricValues
 }
@@ -194,26 +188,33 @@ export interface MetricMeta {
     }
 }
 
-interface MetricCaptureOptions {
+/** What History captures for one Metric adapter. Only additive Metrics and their ratios are stored. */
+export interface MetricHistoryOptions {
+    /** Dimensions to capture. Restored queries may group by any subset. Defaults to none. */
     dimensions?: readonly string[]
-    grain: Grain
+    /** Capture bucket. Defaults to `day`. */
+    grain?: HistoryGrain
+    /** Metrics to restore. Defaults to every additive Metric and every ratio of them. */
     metrics?: readonly string[]
+    /** IANA timezone of buckets and storage partitions. Defaults to `UTC`. */
     timezone?: string
 }
 
-interface CanonicalMetricQueryInput {
+interface CanonicalMetricQueryInput<
+    TDimensions extends DimensionDefinitions = DimensionDefinitions,
+> {
     limit?: number
     projection?: MetricProjection
     time: TimeRange & { grain?: Grain }
     timezone?: string
-    where?: Readonly<Record<string, unknown>>
+    where?: Where<TDimensions>
 }
 
 type MetricCapabilitySchema<
     TMetrics extends MetricDefinitions,
     TDimensions extends DimensionDefinitions,
 > = CapabilitySchema<
-    CanonicalMetricQueryInput,
+    CanonicalMetricQueryInput<TDimensions>,
     MetricData,
     MetricMeta,
     {
@@ -231,7 +232,6 @@ export interface MetricAdapterDefinition<
 > extends CapabilityAdapterDefinition<
     'metrics',
     MetricCapabilitySchema<TMetrics, TDimensions>,
-    MetricQuery<TMetrics, TDimensions>,
     NormalizedMetricQuery,
     MetricExecutionData,
     MetricMeta
@@ -250,9 +250,25 @@ export interface MetricAdapterOptions<
         query: NormalizedMetricQuery,
         context: AdapterExecutionContext,
     ): Promise<MetricAdapterOutput> | MetricAdapterOutput
-    history?: MetricCaptureOptions
+    /** History capture. Defaults to daily UTC buckets of every additive Metric; `false` disables it. */
+    history?: false | MetricHistoryOptions
     metrics: TMetrics
 }
+
+interface CompiledDimension {
+    operators: ReadonlySet<WhereOperator>
+    type: DimensionValueType
+}
+
+type CompiledDimensions = Readonly<Record<string, CompiledDimension>>
+
+interface CompiledScope {
+    metrics: MetricDefinitions
+    owners: ReadonlyMap<string, MetricAdapterDefinition>
+}
+
+const compiledAdapterDimensions = new WeakMap<object, CompiledDimensions>()
+const compiledScopes = new WeakMap<readonly object[], CompiledScope>()
 
 export const defineMetricAdapter = <
     const TMetrics extends MetricDefinitions,
@@ -262,11 +278,11 @@ export const defineMetricAdapter = <
 ): MetricAdapterDefinition<TMetrics, TDimensions> => {
     validateMetricDefinitions(options.metrics)
     const dimensions = options.dimensions ?? {}
-    const materialize = metricHistoryMaterializer(
-        options.metrics,
-        dimensions,
-        options.history ?? { grain: 'day' },
-    )
+    const compiled = compileDimensions(dimensions)
+    const materialize =
+        options.history === false
+            ? undefined
+            : metricHistory(options.metrics, dimensions, options.history ?? {})
     const adapter: MetricAdapterDefinition<TMetrics, TDimensions> = {
         contract: metricContract,
         dimensions,
@@ -278,46 +294,60 @@ export const defineMetricAdapter = <
                 ...(output.quality ? { quality: output.quality } : {}),
             }
         },
-        key: (query: NormalizedMetricQuery) => JSON.stringify(query),
-        materialize,
+        ...(materialize ? { materialize } : {}),
         metricAdapter: true as const,
         metrics: options.metrics,
-        normalize: (input: MetricQuery<TMetrics, TDimensions>) =>
-            normalizeMetricQuery(input, options.metrics, dimensions),
     }
+    compiledAdapterDimensions.set(adapter, compiled)
     return adapter
 }
 
+const getCompiledDimensions = (adapter: MetricAdapterDefinition): CompiledDimensions => {
+    let compiled = compiledAdapterDimensions.get(adapter)
+    if (!compiled) {
+        compiled = compileDimensions(adapter.dimensions)
+        compiledAdapterDimensions.set(adapter, compiled)
+    }
+    return compiled
+}
+
+const compileDimensions = (definitions: DimensionDefinitions): CompiledDimensions => {
+    const compiled: Record<string, CompiledDimension> = {}
+    for (const [field, definition] of Object.entries(definitions)) {
+        compiled[field] = {
+            operators: defaultedOperators(definition),
+            type: dimensionType(definition),
+        }
+    }
+    return compiled
+}
+
 const normalizeMetricQuery = (
-    input: unknown,
+    query: Record<string, unknown>,
     metricDefinitions: MetricDefinitions,
-    dimensionDefinitions: DimensionDefinitions,
+    compiledDimensions: CompiledDimensions,
+    metrics: readonly string[],
 ): NormalizedMetricQuery => {
-    const query = requireRecord(input, 'Metric query')
-    const metrics = stringArray(query.metrics, 'metrics')
     const dimensions =
         query.dimensions === undefined ? [] : stringArray(query.dimensions, 'dimensions')
-    validateSelection(metricDefinitions, dimensionDefinitions, metrics, dimensions)
+    validateSelection(metricDefinitions, compiledDimensions, metrics, dimensions)
     const time = requireRecord(query.time, 'time')
-    if (typeof time.from !== 'string' || typeof time.to !== 'string') {
-        throw new InsightError('INVALID_QUERY', 'Time from and to must be ISO strings')
-    }
     const inputGrain = time.grain
     if (inputGrain !== undefined && !isGrain(inputGrain)) {
-        throw new InsightError(
-            'INVALID_QUERY',
-            `Unsupported time grain: ${JSON.stringify(inputGrain)}`,
-        )
+        throw invalidQuery(`Unsupported time grain: ${JSON.stringify(inputGrain)}`)
     }
     const grain = inputGrain ?? 'auto'
     if (query.limit !== undefined && (!Number.isInteger(query.limit) || Number(query.limit) <= 0)) {
-        throw new InsightError('INVALID_QUERY', 'Query limit must be a positive integer')
+        throw invalidQuery('Query limit must be a positive integer')
     }
-    if (query.timezone !== undefined && typeof query.timezone !== 'string') {
-        throw new InsightError('INVALID_QUERY', 'Timezone must be a string')
+    if (
+        query.timezone !== undefined &&
+        (typeof query.timezone !== 'string' || !isTimeZone(query.timezone))
+    ) {
+        throw invalidQuery('Timezone must be an IANA time zone')
     }
     const where =
-        query.where === undefined ? undefined : normalizeWhere(query.where, dimensionDefinitions)
+        query.where === undefined ? undefined : normalizeWhere(query.where, compiledDimensions)
     const projection =
         query.projection === undefined
             ? grain === 'auto' && dimensions.length === 0
@@ -330,7 +360,9 @@ const normalizeMetricQuery = (
         ...(typeof query.limit === 'number' ? { limit: query.limit } : {}),
         metrics,
         projection,
-        time: normalizeTimeRange({ from: time.from, to: time.to }),
+        // `time` is checked as an object above; normalizeTimeRange validates both ends.
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+        time: normalizeTimeRange(time as unknown as TimeRange),
         timezone: typeof query.timezone === 'string' ? query.timezone : 'UTC',
         ...(where ? { where } : {}),
     }
@@ -338,13 +370,11 @@ const normalizeMetricQuery = (
 
 const validateSelection = (
     metrics: MetricDefinitions,
-    dimensions: DimensionDefinitions,
+    dimensions: CompiledDimensions,
     selectedMetrics: readonly string[],
     selectedDimensions: readonly string[],
 ): void => {
-    if (selectedMetrics.length === 0) {
-        throw new InsightError('INVALID_QUERY', 'At least one metric is required')
-    }
+    if (selectedMetrics.length === 0) throw invalidQuery('At least one metric is required')
     for (const metric of selectedMetrics) {
         if (!Object.hasOwn(metrics, metric)) {
             throw new InsightError('UNSUPPORTED_METRIC', `Unsupported metric: ${metric}`)
@@ -359,87 +389,82 @@ const validateSelection = (
 
 const validateMetricDefinitions = (definitions: MetricDefinitions): void => {
     for (const [metric, definition] of Object.entries(definitions)) {
+        if (metric === '__proto__') {
+            throw invalidConfiguration('Metric name "__proto__" is not allowed')
+        }
         const aggregation = definition.aggregation
+        if (!aggregation || typeof aggregation !== 'object') continue
         if (
-            aggregation?.kind === 'percentile' &&
+            aggregation.kind === 'percentile' &&
             (!(aggregation.quantile > 0) || aggregation.quantile >= 1)
         ) {
-            throw new TypeError(`Metric "${metric}" percentile quantile must be in (0, 1)`)
+            throw invalidConfiguration(`Metric "${metric}" percentile quantile must be in (0, 1)`)
         }
         if (
-            aggregation?.kind === 'ratio' &&
+            aggregation.kind === 'ratio' &&
             (!Object.hasOwn(definitions, aggregation.numerator) ||
                 !Object.hasOwn(definitions, aggregation.denominator))
         ) {
-            throw new TypeError(`Metric "${metric}" ratio inputs must be declared metrics`)
+            throw invalidConfiguration(`Metric "${metric}" ratio inputs must be declared metrics`)
         }
     }
 }
 
 const normalizeWhere = (
     input: unknown,
-    definitions: DimensionDefinitions,
+    dimensions: CompiledDimensions,
 ): CanonicalWhere | undefined => {
     const where = requireRecord(input, 'where')
     const filters: CanonicalWhere[] = []
-    for (const field of Object.keys(where).toSorted()) {
+    for (const field of Object.keys(where).toSorted(compareStrings)) {
         const value = where[field]
         if (field === 'AND' || field === 'OR') {
             if (!Array.isArray(value) || value.length === 0) {
-                throw new InsightError('INVALID_QUERY', `where.${field} must be a non-empty array`)
+                throw invalidQuery(`where.${field} must be a non-empty array`)
             }
-            const children = value.map((child) => normalizeWhere(child, definitions))
-            filters.push(combine(field === 'AND' ? 'and' : 'or', children))
+            filters.push(
+                combine(
+                    field === 'AND' ? 'and' : 'or',
+                    value.map((child) => normalizeWhere(child, dimensions)),
+                ),
+            )
             continue
         }
         if (field === 'NOT') {
-            const child = normalizeWhere(value, definitions)
-            if (!child) throw new InsightError('INVALID_QUERY', 'where.NOT cannot be empty')
+            const child = normalizeWhere(value, dimensions)
+            if (!child) throw invalidQuery('where.NOT cannot be empty')
             filters.push({ filter: child, operator: 'not' })
             continue
         }
-        const definition = definitions[field]
-        if (!definition) {
+        const compiled = dimensions[field]
+        if (!compiled) {
             throw new InsightError('UNSUPPORTED_DIMENSION', `Unsupported where field: ${field}`)
         }
-        filters.push(...fieldFilters(field, value, definition))
+        fieldFiltersInto(field, value, compiled, filters)
     }
     return filters.length === 0 ? undefined : combine('and', filters)
 }
 
-const fieldFilters = (
+const fieldFiltersInto = (
     field: string,
     input: unknown,
-    definition: DimensionInput,
-): CanonicalWhere[] => {
-    const type = typeof definition === 'string' ? definition : definition.type
-    if (!isRecord(input)) {
-        const value = normalizeOperatorValue('eq', input, type)
-        if (value === undefined) {
-            throw new InsightError('INVALID_QUERY', 'where eq requires a value')
-        }
-        return [{ field, operator: 'eq', value }]
+    compiled: CompiledDimension,
+    out: CanonicalWhere[],
+): void => {
+    const push = (operator: WhereOperator, raw: unknown) => {
+        const value = normalizeOperatorValue(operator, raw, compiled.type)
+        out.push(value === undefined ? { field, operator } : { field, operator, value })
     }
-    const allowed = new Set(
-        typeof definition === 'string' || !definition.operators
-            ? defaultOperators(type)
-            : definition.operators,
-    )
-    return Object.keys(input)
-        .toSorted()
-        .map((name) => {
-            if (!isWhereOperator(name) || !allowed.has(name)) {
-                throw new InsightError(
-                    'INVALID_QUERY',
-                    `where field "${field}" does not support operator "${name}"`,
-                )
-            }
-            const value = input[name]
-            const normalized = normalizeOperatorValue(name, value, type)
-            return normalized === undefined
-                ? { field, operator: name }
-                : { field, operator: name, value: normalized }
-        })
+    if (!isRecord(input)) {
+        push('eq', input)
+        return
+    }
+    for (const name of Object.keys(input).toSorted(compareStrings)) {
+        if (!isWhereOperator(name) || !compiled.operators.has(name)) {
+            throw invalidQuery(`where field "${field}" does not support operator "${name}"`)
+        }
+        push(name, input[name])
+    }
 }
 
 const defaultOperators = (type: DimensionValueType): readonly WhereOperator[] => [
@@ -450,7 +475,9 @@ const defaultOperators = (type: DimensionValueType): readonly WhereOperator[] =>
     'isNull',
     'isNotNull',
     ...(type === 'string' ? (['contains', 'notContains', 'matches'] as const) : []),
-    ...(['number', 'date', 'datetime'].includes(type) ? (['gt', 'gte', 'lt', 'lte'] as const) : []),
+    ...(type === 'number' || type === 'date' || type === 'datetime'
+        ? (['gt', 'gte', 'lt', 'lte'] as const)
+        : []),
 ]
 
 const normalizeOperatorValue = (
@@ -459,29 +486,21 @@ const normalizeOperatorValue = (
     type: DimensionValueType,
 ): DimensionValue | readonly Exclude<DimensionValue, null>[] | undefined => {
     if (operator === 'isNull' || operator === 'isNotNull') {
-        if (value !== true) {
-            throw new InsightError('INVALID_QUERY', `where operator "${operator}" requires true`)
-        }
+        if (value !== true) throw invalidQuery(`where operator "${operator}" requires true`)
         return undefined
     }
     if (operator === 'in' || operator === 'notIn') {
-        if (!Array.isArray(value) || value.length === 0) {
-            throw new InsightError(
-                'INVALID_QUERY',
-                `where operator "${operator}" has an invalid value`,
-            )
+        if (
+            !Array.isArray(value) ||
+            value.length === 0 ||
+            !value.every((item) => valueMatches(item, type))
+        ) {
+            throw invalidQuery(`where operator "${operator}" has an invalid value`)
         }
-        const values = value.flatMap((item) => (valueMatches(item, type) ? [item] : []))
-        if (values.length !== value.length) {
-            throw new InsightError(
-                'INVALID_QUERY',
-                `where operator "${operator}" has an invalid value`,
-            )
-        }
-        return values
+        return value
     }
     if (!valueMatches(value, type)) {
-        throw new InsightError('INVALID_QUERY', `where operator "${operator}" has an invalid value`)
+        throw invalidQuery(`where operator "${operator}" has an invalid value`)
     }
     return value
 }
@@ -500,20 +519,24 @@ const combine = (
     operator: 'and' | 'or',
     input: readonly (CanonicalWhere | undefined)[],
 ): CanonicalWhere => {
-    const filters = input
-        .flatMap((filter) =>
-            filter && 'filters' in filter && filter.operator === operator
-                ? filter.filters
-                : filter
-                  ? [filter]
-                  : [],
-        )
-        .toSorted((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)))
-    if (filters.length === 0) {
-        throw new InsightError('INVALID_QUERY', `where ${operator.toUpperCase()} cannot be empty`)
+    const flat: CanonicalWhere[] = []
+    for (const filter of input) {
+        if (!filter) continue
+        if ('filters' in filter && filter.operator === operator) flat.push(...filter.filters)
+        else flat.push(filter)
     }
-    return filters.length === 1 ? filters[0]! : { filters, operator }
+    if (flat.length === 0) throw invalidQuery(`where ${operator.toUpperCase()} cannot be empty`)
+    if (flat.length === 1) return flat[0]!
+    return {
+        filters: flat
+            .map((filter) => ({ filter, key: JSON.stringify(filter) }))
+            .toSorted((left, right) => compareStrings(left.key, right.key))
+            .map((entry) => entry.filter),
+        operator,
+    }
 }
+
+const isWhereOperator = (value: string): value is WhereOperator => whereOperators.has(value)
 
 const whereOperators = new Set<string>([
     'eq',
@@ -530,48 +553,64 @@ const whereOperators = new Set<string>([
     'isNull',
     'isNotNull',
 ])
-const isWhereOperator = (value: string): value is WhereOperator => whereOperators.has(value)
 
 const metricData = (
     query: NormalizedMetricQuery,
     output: MetricAdapterOutput,
 ): MetricExecutionData => {
-    const rows = includesRows(query.projection)
-        ? (output.points ?? []).map((point) => ({
-              ...(point.dimensions ? { dimensions: point.dimensions } : {}),
-              ...(point.time ? { time: normalizeTimestamp(point.time, 'Metric point time') } : {}),
-              values: selectedMetricValues(query.metrics, point.values, 'point'),
-          }))
-        : undefined
-    return {
-        ...(includesAggregate(query.projection)
-            ? { aggregate: selectedMetricValues(query.metrics, output.values ?? {}, 'value') }
-            : {}),
-        ...(rows ? { rows } : {}),
+    const data: { aggregate?: MetricValues; rows?: readonly MetricPoint[] } = {}
+    const metrics = query.metrics
+    if (includesAggregate(query.projection)) {
+        data.aggregate = selectedValues(metrics, output.values ?? {}, 'value')
     }
+    if (includesRows(query.projection)) {
+        const points = output.points
+        if (!points || points.length === 0) {
+            data.rows = []
+        } else {
+            const count =
+                query.limit === undefined ? points.length : Math.min(points.length, query.limit)
+            const rows: MetricPoint[] = []
+            for (let index = 0; index < count; index += 1) {
+                const point = points[index]!
+                rows.push({
+                    ...(point.dimensions ? { dimensions: point.dimensions } : {}),
+                    ...(point.time
+                        ? { time: normalizeTimestamp(point.time, 'Metric point time') }
+                        : {}),
+                    values: selectedValues(metrics, point.values, 'point'),
+                })
+            }
+            data.rows = rows
+        }
+    }
+    return data
 }
 
-const selectedMetricValues = (
+const selectedValues = (
     metrics: readonly string[],
     values: MetricValues,
     location: 'point' | 'value',
-): MetricValues =>
-    Object.fromEntries(
-        metrics.map((metric) => [
-            metric,
-            finiteOrNull(values[metric], `Metric "${metric}" ${location}`),
-        ]),
-    )
+): MetricValues => {
+    const selected: Record<string, number | null> = {}
+    for (let index = 0; index < metrics.length; index += 1) {
+        const metric = metrics[index]!
+        const value = values[metric]
+        if (value !== null && (typeof value !== 'number' || !Number.isFinite(value))) {
+            throw invalidQuery(`Metric "${metric}" ${location} must be finite or null`)
+        }
+        selected[metric] = value
+    }
+    return selected
+}
 
-const grains = new Set<string>(['minute', 'hour', 'day', 'week', 'month', 'year'])
-const isGrain = (value: unknown): value is Grain => typeof value === 'string' && grains.has(value)
+const grainOrder: readonly Grain[] = ['minute', 'hour', 'day', 'week', 'month', 'year']
+const grainSet = new Set<string>(grainOrder)
+const isGrain = (value: unknown): value is Grain => typeof value === 'string' && grainSet.has(value)
 
 const metricProjection = (value: unknown): MetricProjection => {
     if (value !== 'aggregate' && value !== 'both' && value !== 'rows') {
-        throw new InsightError(
-            'INVALID_QUERY',
-            `Unsupported Metric projection: ${JSON.stringify(value)}`,
-        )
+        throw invalidQuery(`Unsupported Metric projection: ${JSON.stringify(value)}`)
     }
     return value
 }
@@ -580,27 +619,17 @@ const includesAggregate = (projection: MetricProjection): boolean => projection 
 const includesRows = (projection: MetricProjection): boolean => projection !== 'aggregate'
 
 const stringArray = (value: unknown, name: string): string[] => {
-    if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
-        throw new InsightError('INVALID_QUERY', `${name} must be a string array`)
+    if (!Array.isArray(value) || !value.every((item) => typeof item === 'string')) {
+        throw invalidQuery(`${name} must be a string array`)
     }
-    return [...new Set(value)]
+    return uniqueStrings(value)
 }
 
-const finiteOrNull = (value: unknown, name: string): number | null => {
-    if (value === null) return null
-    if (typeof value !== 'number' || !Number.isFinite(value)) {
-        throw new InsightError('INVALID_QUERY', `${name} must be finite or null`)
-    }
-    return value
+const emptyValues = (metrics: readonly string[]): Record<string, number | null> => {
+    const values: Record<string, number | null> = {}
+    for (let index = 0; index < metrics.length; index += 1) values[metrics[index]!] = null
+    return values
 }
-
-const requireRecord = (value: unknown, name: string): Record<string, unknown> => {
-    if (!isRecord(value)) throw new InsightError('INVALID_QUERY', `${name} must be an object`)
-    return value
-}
-
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-    typeof value === 'object' && value !== null && !Array.isArray(value)
 
 const metricContract: MetricContract = {
     key: (query) => JSON.stringify(query),
@@ -613,24 +642,16 @@ const metricContract: MetricContract = {
                 ...(single.result.quality ? { quality: single.result.quality } : {}),
             }
         }
-        const rows = includesRows(query.projection)
-            ? new Map<
-                  string,
-                  {
-                      dimensions?: Partial<DimensionValues>
-                      time?: string
-                      values: Record<string, number | null>
-                  }
-              >()
+        const withAggregate = includesAggregate(query.projection)
+        const withRows = includesRows(query.projection)
+        const aggregate = withAggregate ? emptyValues(query.metrics) : undefined
+        const rows = withRows
+            ? new Map<string, MetricPoint & { values: Record<string, number | null> }>()
             : undefined
-        const aggregate: Record<string, number | null> | undefined = includesAggregate(
-            query.projection,
-        )
-            ? Object.fromEntries(query.metrics.map((metric) => [metric, null]))
-            : undefined
+
         for (const contribution of contributions) {
             // Metric adapters canonicalize their result before Core invokes the contract.
-            // eslint-disable-next-line typescript/no-unsafe-type-assertion
+            // oxlint-disable-next-line typescript/no-unsafe-type-assertion
             const data = contribution.result.data as MetricExecutionData
             if (aggregate && data.aggregate) {
                 for (const metric of query.metrics) {
@@ -639,26 +660,30 @@ const metricContract: MetricContract = {
                     }
                 }
             }
-            if (rows) {
-                for (const point of data.rows ?? []) {
-                    const key = metricPointKey(point, query.dimensions)
-                    const row = rows.get(key) ?? {
-                        ...(point.dimensions ? { dimensions: point.dimensions } : {}),
-                        ...(point.time ? { time: point.time } : {}),
-                        values: Object.fromEntries(query.metrics.map((metric) => [metric, null])),
+            if (rows && data.rows) {
+                for (const point of data.rows) {
+                    const key = pointKey(point, query.dimensions)
+                    let row = rows.get(key)
+                    if (!row) {
+                        row = {
+                            ...(point.dimensions ? { dimensions: point.dimensions } : {}),
+                            ...(point.time ? { time: point.time } : {}),
+                            values: emptyValues(query.metrics),
+                        }
+                        rows.set(key, row)
                     }
                     for (const metric of query.metrics) {
                         if (Object.hasOwn(point.values, metric)) {
                             row.values[metric] = point.values[metric] ?? null
                         }
                     }
-                    rows.set(key, row)
                 }
             }
         }
         const mergedRows = rows
             ? [...rows]
-                  .toSorted(([left], [right]) => left.localeCompare(right))
+                  .toSorted(([left], [right]) => compareStrings(left, right))
+                  .slice(0, query.limit)
                   .map(([, row]) => row)
             : undefined
         return {
@@ -674,26 +699,35 @@ const metricContract: MetricContract = {
     },
     name: 'metrics',
     normalize(input, adapters) {
-        const metrics = metricAdapters(adapters)
         const query = requireRecord(input, 'Metric query')
-        const selected = stringArray(query.metrics, 'metrics')
-        const owners = new Map<string, MetricAdapterDefinition>()
-        for (const adapter of metrics) {
-            for (const metric of Object.keys(adapter.metrics)) owners.set(metric, adapter)
-        }
-        const contributing = new Set<MetricAdapterDefinition>()
-        for (const metric of selected) {
-            const owner = owners.get(metric)
-            if (!owner) {
-                throw new InsightError('UNSUPPORTED_METRIC', `Unsupported metric: ${metric}`)
+        if (adapters.length === 1) {
+            const adapter = adapters[0]!
+            if (!isMetricAdapter(adapter)) {
+                throw invalidConfiguration('Metrics contract received an invalid adapter')
             }
-            contributing.add(owner)
+            const metrics = stringArray(query.metrics, 'metrics')
+            return normalizeMetricQuery(
+                query,
+                adapter.metrics,
+                getCompiledDimensions(adapter),
+                metrics,
+            )
         }
-        return normalizeMetricQuery(
-            input,
-            Object.fromEntries(metrics.flatMap((adapter) => Object.entries(adapter.metrics))),
-            compatibleDimensions([...contributing]),
-        )
+        const scope = getCompiledScope(adapters)
+        const selectedMetrics = stringArray(query.metrics, 'metrics')
+        if (selectedMetrics.length === 0) throw invalidQuery('At least one metric is required')
+        const contributing: MetricAdapterDefinition[] = []
+        for (const metric of selectedMetrics) {
+            const owner = scope.owners.get(metric)
+            if (!owner)
+                throw new InsightError('UNSUPPORTED_METRIC', `Unsupported metric: ${metric}`)
+            if (!contributing.includes(owner)) contributing.push(owner)
+        }
+        const dimensions =
+            contributing.length === 1
+                ? getCompiledDimensions(contributing[0]!)
+                : compatibleCompiledDimensions(contributing)
+        return normalizeMetricQuery(query, scope.metrics, dimensions, selectedMetrics)
     },
     plan(query, adapter) {
         if (!isMetricAdapter(adapter)) return undefined
@@ -701,25 +735,41 @@ const metricContract: MetricContract = {
         return metrics.length === 0 ? undefined : { ...query, metrics }
     },
     validate(adapters) {
-        const owners = new Map<string, MetricAdapterDefinition>()
+        const owners = new Set<string>()
         for (const adapter of metricAdapters(adapters)) {
             for (const metric of Object.keys(adapter.metrics)) {
                 if (owners.has(metric)) {
-                    throw new InsightError(
-                        'INVALID_QUERY',
+                    throw invalidConfiguration(
                         `Metric "${metric}" has more than one adapter in the Scope`,
                     )
                 }
-                owners.set(metric, adapter)
+                owners.add(metric)
             }
         }
     },
 }
 
+const getCompiledScope = (adapters: readonly object[]): CompiledScope => {
+    let cached = compiledScopes.get(adapters)
+    if (!cached) {
+        const owners = new Map<string, MetricAdapterDefinition>()
+        const metrics: Record<string, MetricDefinition> = {}
+        for (const adapter of metricAdapters(adapters)) {
+            for (const [metric, definition] of Object.entries(adapter.metrics)) {
+                owners.set(metric, adapter)
+                metrics[metric] = definition
+            }
+        }
+        cached = { metrics, owners }
+        compiledScopes.set(adapters, cached)
+    }
+    return cached
+}
+
 const metricAdapters = (adapters: readonly object[]): MetricAdapterDefinition[] => {
     const metrics = adapters.filter(isMetricAdapter)
     if (metrics.length !== adapters.length) {
-        throw new InsightError('INVALID_QUERY', 'Metrics contract received an invalid adapter')
+        throw invalidConfiguration('Metrics contract received an invalid adapter')
     }
     return metrics
 }
@@ -730,28 +780,23 @@ const isMetricAdapter = (value: object): value is MetricAdapterDefinition =>
     isRecord(value.metrics) &&
     isRecord(value.dimensions)
 
-const compatibleDimensions = (
+const compatibleCompiledDimensions = (
     adapters: readonly MetricAdapterDefinition[],
-): DimensionDefinitions => {
-    if (adapters.length === 0) return {}
-    const dimensions: Record<string, DimensionInput> = {}
-    for (const [field, definition] of Object.entries(adapters[0]!.dimensions)) {
-        const type = dimensionType(definition)
-        const operators = defaultedOperators(definition)
-        if (
-            adapters.slice(1).every((adapter) => {
-                const candidate = adapter.dimensions[field]
-                return candidate !== undefined && dimensionType(candidate) === type
-            })
-        ) {
-            const common = [...operators].filter((operator) =>
-                adapters
-                    .slice(1)
-                    .every((adapter) =>
-                        defaultedOperators(adapter.dimensions[field]!).has(operator),
-                    ),
-            )
-            dimensions[field] = { operators: common, type }
+): CompiledDimensions => {
+    const [first, ...rest] = adapters
+    if (!first) return {}
+    const firstCompiled = getCompiledDimensions(first)
+    const restCompiled = rest.map(getCompiledDimensions)
+    const dimensions: Record<string, CompiledDimension> = {}
+    for (const [field, def] of Object.entries(firstCompiled)) {
+        if (restCompiled.every((candidate) => candidate[field]?.type === def.type)) {
+            const operators = new Set<WhereOperator>()
+            for (const operator of def.operators) {
+                if (restCompiled.every((candidate) => candidate[field]!.operators.has(operator))) {
+                    operators.add(operator)
+                }
+            }
+            dimensions[field] = { operators, type: def.type }
         }
     }
     return dimensions
@@ -760,410 +805,331 @@ const compatibleDimensions = (
 const dimensionType = (definition: DimensionInput): DimensionValueType =>
     typeof definition === 'string' ? definition : definition.type
 
-const defaultedOperators = (definition: DimensionInput): Set<WhereOperator> =>
+const defaultedOperators = (definition: DimensionInput): ReadonlySet<WhereOperator> =>
     new Set(
         typeof definition === 'string' || !definition.operators
             ? defaultOperators(dimensionType(definition))
             : definition.operators,
     )
 
-const requireMetricData = (value: unknown, projection?: MetricProjection): MetricExecutionData => {
-    if (!isRecord(value)) {
-        throw new InsightError('INVALID_QUERY', 'Metric adapter returned invalid data')
-    }
-    if (
-        (projection === undefined
-            ? value.aggregate !== undefined
-            : includesAggregate(projection)) &&
-        !isRecord(value.aggregate)
-    ) {
-        throw new InsightError('INVALID_QUERY', 'Metric adapter returned invalid aggregate')
-    }
-    const rows = value.rows
-    if (
-        (projection === undefined ? rows !== undefined : includesRows(projection)) &&
-        !Array.isArray(rows)
-    ) {
-        throw new InsightError('INVALID_QUERY', 'Metric adapter returned invalid rows')
-    }
-    return value
-}
-
-const metricHistoryMaterializer = (
-    definitions: MetricDefinitions,
-    dimensions: DimensionDefinitions,
-    capture: MetricCaptureOptions,
-): HistoryMaterializer<NormalizedMetricQuery, MetricExecutionData, MetricMeta> => {
-    const metrics = capture.metrics ?? Object.keys(definitions)
-    const selectedDimensions = capture.dimensions ?? []
-    const timezone = capture.timezone ?? 'UTC'
-    historyTimezone(timezone)
-    for (const metric of metrics) {
-        if (!Object.hasOwn(definitions, metric)) {
-            throw new TypeError(`Unknown History metric "${metric}"`)
-        }
-    }
-    for (const dimension of selectedDimensions) {
-        if (!Object.hasOwn(dimensions, dimension)) {
-            throw new TypeError(`Unknown History dimension "${dimension}"`)
-        }
-    }
-    return {
-        capture: (range) => ({
-            dimensions: selectedDimensions,
-            grain: capture.grain,
-            metrics,
-            projection: 'both',
-            time: normalizeTimeRange(range),
-            timezone,
-        }),
-        itemId: () => 'metrics',
-        items: (data) => [requireMetricData(data, 'both')],
-        isCompatible: (_query, segments) =>
-            segments.length > 0 &&
-            compatibleSourceTimezones(segments) &&
-            segments.every(({ meta, range }) =>
-                compatibleMetricSegment(meta, range, capture.grain, timezone),
-            ),
-        materialize: (query, items, segments) => ({
-            data: materializeMetricData(
-                mergeStoredMetricData(items.map((item) => requireMetricData(item, 'both'))),
-                definitions,
-                query,
-                capture.grain,
-            ),
-            meta: metricHistoryMeta(query, segments),
-        }),
-        range: (query) =>
-            query.where === undefined &&
-            query.metrics.every((metric) => metrics.includes(metric)) &&
-            query.dimensions.every((dimension) => selectedDimensions.includes(dimension)) &&
-            canMaterializeMetricQuery(query, capture, selectedDimensions, definitions, metrics)
-                ? query.time
-                : undefined,
-        read: 'all',
-        sortKey: () => 'metrics',
-    }
-}
-
-const grainOrder: readonly Grain[] = ['minute', 'hour', 'day', 'week', 'month', 'year']
-
-const historyFormatters = new Map<string, Intl.DateTimeFormat>()
-
-const historyTimezone = (timezone: string): Intl.DateTimeFormat => {
-    const existing = historyFormatters.get(timezone)
-    if (existing) return existing
-    let formatter: Intl.DateTimeFormat
-    try {
-        formatter = new Intl.DateTimeFormat('en-GB-u-ca-iso8601', {
-            day: '2-digit',
-            hour: '2-digit',
-            hourCycle: 'h23',
-            minute: '2-digit',
-            month: '2-digit',
-            second: '2-digit',
-            timeZone: timezone,
-            weekday: 'short',
-            year: 'numeric',
-        })
-        formatter.format(0)
-    } catch {
-        throw new TypeError(`Invalid History timezone "${timezone}"`)
-    }
-    historyFormatters.set(timezone, formatter)
-    return formatter
-}
-
-const isBucketBoundary = (value: string, grain: Grain, timezone: string): boolean => {
-    const date = new Date(value)
-    if (!Number.isFinite(date.valueOf()) || date.getUTCMilliseconds() !== 0) return false
-    const parts = historyTimezone(timezone).formatToParts(date)
-    const number = (type: Intl.DateTimeFormatPartTypes) =>
-        Number(parts.find((part) => part.type === type)?.value ?? Number.NaN)
-    if (number('second') !== 0) return false
-    if (grain === 'minute') return true
-    if (number('minute') !== 0) return false
-    if (grain === 'hour') return true
-    if (number('hour') !== 0) return false
-    if (grain === 'day') return true
-    if (grain === 'week') {
-        return parts.some((part) => part.type === 'weekday' && part.value === 'Mon')
-    }
-    if (number('day') !== 1) return false
-    return grain === 'month' || number('month') === 1
-}
-
-const compatibleMetricSegment = (
-    meta: MetricMeta | undefined,
-    range: TimeRange,
-    grain: Grain,
-    timezone: string,
-): boolean => {
-    const temporal = meta?.temporal
-    const provisionalFrom = meta?.freshness?.provisionalFrom
-    return (
-        isBucketBoundary(range.from, grain, timezone) &&
-        isBucketBoundary(range.to, grain, timezone) &&
-        (temporal?.grain === undefined || temporal.grain === grain) &&
-        (temporal?.bucketTimezone === undefined || temporal.bucketTimezone === timezone) &&
-        (provisionalFrom === undefined || Number.isFinite(new Date(provisionalFrom).valueOf()))
-    )
-}
-
-const compatibleSourceTimezones = (segments: readonly { meta?: MetricMeta }[]): boolean =>
-    new Set(
-        segments.flatMap(({ meta }) =>
-            meta?.temporal?.sourceTimezone ? [meta.temporal.sourceTimezone] : [],
-        ),
-    ).size <= 1
-
-const metricHistoryMeta = (
-    query: NormalizedMetricQuery,
-    segments: readonly { meta?: MetricMeta }[],
-): MetricMeta => {
-    const provisionalFrom = segments
-        .flatMap(({ meta }) =>
-            meta?.freshness?.provisionalFrom
-                ? [new Date(meta.freshness.provisionalFrom).toISOString()]
-                : [],
-        )
-        .toSorted()[0]
-    const sourceTimezone = segments.find(({ meta }) => meta?.temporal?.sourceTimezone)?.meta
-        ?.temporal?.sourceTimezone
-    return {
-        ...(provisionalFrom ? { freshness: { provisionalFrom } } : {}),
-        temporal: {
-            bucketTimezone: query.timezone,
-            ...(query.grain === 'auto' ? {} : { grain: query.grain }),
-            ...(sourceTimezone ? { sourceTimezone } : {}),
-        },
-    }
-}
-
-const canMaterializeMetricQuery = (
-    query: NormalizedMetricQuery,
-    capture: MetricCaptureOptions,
-    capturedDimensions: readonly string[],
-    definitions: MetricDefinitions,
-    capturedMetrics: readonly string[],
-): boolean => {
-    const timezone = capture.timezone ?? 'UTC'
-    if (
-        query.timezone !== timezone ||
-        !isBucketBoundary(query.time.from, capture.grain, timezone) ||
-        !isBucketBoundary(query.time.to, capture.grain, timezone)
-    ) {
-        return false
-    }
-    const safeMetrics = query.metrics.every((metric) =>
-        canRollupMetric(metric, definitions, capturedMetrics, new Set()),
-    )
-    if (includesAggregate(query.projection) && !safeMetrics) return false
-    if (!includesRows(query.projection)) return true
-    if (
-        query.grain !== 'auto' &&
-        grainOrder.indexOf(query.grain) < grainOrder.indexOf(capture.grain)
-    ) {
-        return false
-    }
-    const preservesGrain = query.grain === capture.grain
-    if (!preservesGrain && timezone !== 'UTC') return false
-    const preservesDimensions =
-        query.dimensions.length === capturedDimensions.length &&
-        query.dimensions.every((dimension) => capturedDimensions.includes(dimension))
-    return (preservesGrain && preservesDimensions) || safeMetrics
-}
-
-const canRollupMetric = (
-    metric: string,
-    definitions: MetricDefinitions,
-    capturedMetrics: readonly string[],
-    seen: ReadonlySet<string>,
-): boolean => {
-    if (!capturedMetrics.includes(metric) || seen.has(metric)) return false
-    const definition = definitions[metric]
-    if (!definition) return false
-    if (definition.rollup === 'additive') return true
-    if (definition.aggregation?.kind !== 'ratio') return false
-    const next = new Set(seen).add(metric)
-    return (
-        canRollupMetric(definition.aggregation.numerator, definitions, capturedMetrics, next) &&
-        canRollupMetric(definition.aggregation.denominator, definitions, capturedMetrics, next)
-    )
-}
-
-interface StoredMetricData {
-    aggregates: readonly MetricValues[]
-    rows: readonly MetricPoint[]
-}
-
-const mergeStoredMetricData = (values: readonly MetricExecutionData[]): StoredMetricData => {
-    const rows = values.flatMap((value) => value.rows ?? [])
-    return {
-        aggregates: values.flatMap((value) => (value.aggregate ? [value.aggregate] : [])),
-        rows,
-    }
-}
-
-const materializeMetricData = (
-    data: StoredMetricData,
-    definitions: MetricDefinitions,
-    query: NormalizedMetricQuery,
-    capturedGrain: Grain,
-): MetricExecutionData => {
-    const resolve = (metric: string, points: readonly MetricPoint[]): number | null => {
-        const definition = definitions[metric]
-        if (!definition) {
-            throw new InsightError('HISTORY_CORRUPT', `Unknown stored metric "${metric}"`)
-        }
-        if (definition.aggregation?.kind === 'ratio') {
-            return metricRatio(
-                resolve(definition.aggregation.numerator, points),
-                resolve(definition.aggregation.denominator, points),
-            )
-        }
-        return aggregateStoredMetric(
-            points.map((point) => point.values[metric] ?? null),
-            definition,
-            metric,
-        )
-    }
-    const filteredRows = data.rows.filter(
-        (point) => !point.time || (point.time >= query.time.from && point.time < query.time.to),
-    )
-    const groups = includesRows(query.projection) ? new Map<string, MetricPoint[]>() : undefined
-    if (groups) {
-        for (const point of filteredRows) {
-            const normalized: MetricPoint = {
-                ...(query.dimensions.length > 0
-                    ? {
-                          dimensions: Object.fromEntries(
-                              query.dimensions.map((dimension) => [
-                                  dimension,
-                                  point.dimensions?.[dimension] ?? null,
-                              ]),
-                          ),
-                      }
-                    : {}),
-                ...(query.grain === 'auto' || !point.time
-                    ? {}
-                    : {
-                          time:
-                              query.grain === capturedGrain
-                                  ? point.time
-                                  : metricBucketStart(point.time, query.grain),
-                      }),
-                values: point.values,
-            }
-            const key = metricPointKey(normalized, query.dimensions)
-            const group = groups.get(key) ?? []
-            group.push(normalized)
-            groups.set(key, group)
-        }
-    }
-    const points = groups
-        ? [...groups]
-              .toSorted(([left], [right]) => left.localeCompare(right))
-              .map(([, group]) => ({
-                  ...(group[0]?.dimensions ? { dimensions: group[0].dimensions } : {}),
-                  ...(group[0]?.time ? { time: group[0].time } : {}),
-                  values: Object.fromEntries(
-                      query.metrics.map((metric) => [metric, resolve(metric, group)]),
-                  ),
-              }))
-        : []
-    const limited = query.limit ? points.slice(0, query.limit) : points
-    const scalar = (metric: string): number | null => {
-        const definition = definitions[metric]
-        if (!definition) {
-            throw new InsightError('HISTORY_CORRUPT', `Unknown stored metric "${metric}"`)
-        }
-        return definition.aggregation?.kind === 'ratio'
-            ? metricRatio(
-                  scalar(definition.aggregation.numerator),
-                  scalar(definition.aggregation.denominator),
-              )
-            : aggregateStoredMetric(
-                  data.aggregates.map((aggregate) => aggregate[metric] ?? null),
-                  definition,
-                  metric,
-              )
-    }
-    return {
-        ...(includesAggregate(query.projection)
-            ? {
-                  aggregate: Object.fromEntries(
-                      query.metrics.map((metric) => [
-                          metric,
-                          filteredRows.length ? resolve(metric, filteredRows) : scalar(metric),
-                      ]),
-                  ),
-              }
-            : {}),
-        ...(includesRows(query.projection) ? { rows: limited } : {}),
-    }
-}
-
-const aggregateStoredMetric = (
-    values: readonly (number | null)[],
-    definition: MetricDefinition,
-    metric: string,
-): number | null => {
-    const present = values.filter((value): value is number => value !== null)
-    if (definition.rollup === 'additive') {
-        return present.reduce((total, value) => total + value, 0)
-    }
-    if (definition.aggregation?.kind === 'last') return values.at(-1) ?? null
-    if (values.length <= 1) return values[0] ?? null
-    const reason =
-        definition.aggregation?.kind === 'percentile'
-            ? 'percentile'
-            : (definition.aggregation?.kind ?? definition.rollup ?? 'unspecified')
-    throw new InsightError(
-        'UNSAFE_ROLLUP',
-        `Metric "${metric}" cannot roll up ${reason} values safely`,
-    )
-}
-
-const metricRatio = (
-    numerator: number | null | undefined,
-    denominator: number | null | undefined,
-) =>
-    numerator === null || numerator === undefined || !denominator ? null : numerator / denominator
-
-const metricBucketStart = (value: string, grain: Grain): string => {
-    const date = new Date(value)
-    if (!Number.isFinite(date.valueOf())) {
-        throw new InsightError('HISTORY_CORRUPT', `Invalid History timestamp: ${value}`)
-    }
-    if (grain === 'year') date.setUTCMonth(0, 1)
-    if (grain === 'year' || grain === 'month') date.setUTCDate(1)
-    if (grain === 'week') {
-        const weekday = date.getUTCDay() || 7
-        date.setUTCDate(date.getUTCDate() - weekday + 1)
-    }
-    if (['year', 'month', 'week', 'day'].includes(grain)) date.setUTCHours(0)
-    if (grain !== 'minute') date.setUTCMinutes(0)
-    date.setUTCSeconds(0, 0)
-    return date.toISOString()
-}
-
-const metricPointKey = (
+const pointKey = (
     point: { dimensions?: Partial<DimensionValues>; time?: string },
     dimensions: readonly string[],
-): string =>
-    `${point.time ?? ''}\0${JSON.stringify(
-        dimensions.map((dimension) => point.dimensions?.[dimension] ?? null),
-    )}`
+): string => {
+    const time = point.time ?? ''
+    if (dimensions.length === 0) return time
+    if (dimensions.length === 1) {
+        const value = point.dimensions?.[dimensions[0]!] ?? null
+        return `${time}\0${typeof value === 'string' ? `\x01${value}` : String(value)}`
+    }
+    return `${time}\0${JSON.stringify(dimensions.map((dimension) => point.dimensions?.[dimension] ?? null))}`
+}
 
 const mergeMetricMeta = (
     contributions: readonly CapabilityContribution[],
 ): { meta?: MetricMeta } => {
-    const metas = contributions.flatMap(({ result }) => (result.meta ? [result.meta] : []))
-    if (metas.length === 0) return {}
-    const first = JSON.stringify(metas[0])
-    if (!metas.every((meta) => JSON.stringify(meta) === first)) return {}
-    // Metric adapters are the only producers accepted by this contract.
-    // eslint-disable-next-line typescript/no-unsafe-type-assertion
-    return { meta: metas[0] as MetricMeta }
+    let first: MetricMeta | undefined
+    let firstJson: string | undefined
+    for (const { result } of contributions) {
+        if (!result.meta) continue
+        if (!first) {
+            first = result.meta
+        } else {
+            firstJson ??= JSON.stringify(first)
+            if (JSON.stringify(result.meta) !== firstJson) return {}
+        }
+    }
+    return first ? { meta: first } : {}
 }
+
+/**
+ * History stores time-bucketed rows of additive Metrics. Sums of additive values and ratios of
+ * those sums are exact for any bucket-aligned range, so History answers only those queries; every
+ * other query runs live.
+ */
+const metricHistory = (
+    definitions: MetricDefinitions,
+    dimensionDefinitions: DimensionDefinitions,
+    options: MetricHistoryOptions,
+): HistoryMaterializer<NormalizedMetricQuery, MetricExecutionData, MetricMeta> | undefined => {
+    const grain = options.grain ?? 'day'
+    const timezone = options.timezone ?? 'UTC'
+    if (grain !== 'day' && grain !== 'hour') {
+        throw invalidConfiguration('Metric History grain must be "hour" or "day"')
+    }
+    if (!isTimeZone(timezone)) {
+        throw invalidConfiguration(`Invalid Metric History timezone "${timezone}"`)
+    }
+    const inputs = (metric: string, seen = new Set<string>()): readonly string[] | undefined => {
+        const definition = definitions[metric]
+        if (!definition || seen.has(metric)) return undefined
+        if (definition.aggregation === 'sum' || definition.aggregation === 'count') return [metric]
+        if (typeof definition.aggregation !== 'object' || definition.aggregation.kind !== 'ratio') {
+            return undefined
+        }
+        const next = new Set(seen).add(metric)
+        const numerator = inputs(definition.aggregation.numerator, next)
+        const denominator = inputs(definition.aggregation.denominator, next)
+        return numerator && denominator ? [...numerator, ...denominator] : undefined
+    }
+    const selected = options.metrics ?? Object.keys(definitions).filter((metric) => inputs(metric))
+    for (const metric of selected) {
+        if (!inputs(metric)) {
+            throw invalidConfiguration(
+                `History metric "${metric}" must be additive or a ratio of additive metrics`,
+            )
+        }
+    }
+    if (selected.length === 0) return undefined
+    const restorable = new Set(selected)
+    const stored = [...new Set(selected.flatMap((metric) => inputs(metric)!))].toSorted(
+        compareStrings,
+    )
+    const dimensions = options.dimensions ?? []
+    for (const dimension of dimensions) {
+        if (!Object.hasOwn(dimensionDefinitions, dimension) || dimension === 'time') {
+            throw invalidConfiguration(`Unknown History dimension "${dimension}"`)
+        }
+    }
+    const dimensionSet = new Set(dimensions)
+    const dimensionColumn = new Map(dimensions.map((dimension, index) => [dimension, 1 + index]))
+    const storedSlot = new Map(stored.map((metric, index) => [metric, index]))
+    const storedCount = stored.length
+    const storedStart = 1 + dimensions.length
+    const width = storedStart + storedCount
+    const grainIndex = grainOrder.indexOf(grain)
+
+    const resolveMetric = (
+        metric: string,
+        count: number,
+        sums: Float64Array,
+        has: Uint8Array,
+    ): number | null => {
+        const aggregation = definitions[metric]!.aggregation
+        if (typeof aggregation === 'object' && aggregation.kind === 'ratio') {
+            const numerator = resolveMetric(aggregation.numerator, count, sums, has)
+            const denominator = resolveMetric(aggregation.denominator, count, sums, has)
+            return numerator === null || !denominator ? null : numerator / denominator
+        }
+        if (count === 0) return 0
+        const slot = storedSlot.get(metric)!
+        return has[slot] === 1 ? sums[slot]! : null
+    }
+
+    const resolveValues = (
+        metrics: readonly string[],
+        count: number,
+        sums: Float64Array,
+        has: Uint8Array,
+    ): MetricValues => {
+        const values: Record<string, number | null> = {}
+        for (const metric of metrics) values[metric] = resolveMetric(metric, count, sums, has)
+        return values
+    }
+
+    return {
+        capture: (time) => ({
+            dimensions,
+            grain,
+            metrics: stored,
+            projection: 'rows',
+            time,
+            timezone,
+        }),
+        grain,
+        range(query) {
+            if (query.where !== undefined || query.timezone !== timezone) return undefined
+            const from = Date.parse(query.time.from)
+            const to = Date.parse(query.time.to)
+            if (!isZonedBoundary(from, grain, timezone) || !isZonedBoundary(to, grain, timezone)) {
+                return undefined
+            }
+            if (
+                query.metrics.some((metric) => !restorable.has(metric)) ||
+                query.dimensions.some((dimension) => !dimensionSet.has(dimension))
+            ) {
+                return undefined
+            }
+            if (includesRows(query.projection)) {
+                const rollup = query.grain !== 'auto' && query.grain !== grain
+                if (query.grain === 'auto' && query.dimensions.length === 0) return undefined
+                if (query.grain !== 'auto' && grainOrder.indexOf(query.grain) < grainIndex) {
+                    return undefined
+                }
+                if (rollup && timezone !== 'UTC') return undefined
+                if (
+                    query.limit !== undefined &&
+                    (query.grain === 'auto' || query.dimensions.length > 0)
+                ) {
+                    return undefined
+                }
+            }
+            return query.time
+        },
+        restore(query, parts) {
+            const from = Date.parse(query.time.from)
+            const to = Date.parse(query.time.to)
+            const withAggregate = includesAggregate(query.projection)
+            const withRows = includesRows(query.projection)
+            const aggSums = withAggregate ? new Float64Array(storedCount) : undefined
+            const aggHas = withAggregate ? new Uint8Array(storedCount) : undefined
+            let aggCount = 0
+
+            const dimIndices = query.dimensions.map((dimension) => dimensionColumn.get(dimension)!)
+            const dimCount = dimIndices.length
+
+            interface GroupAccumulator {
+                count: number
+                has: Uint8Array
+                point: Omit<MetricPoint, 'values'>
+                sums: Float64Array
+            }
+            const groups = withRows ? new Map<string, GroupAccumulator>() : undefined
+            let minProvisionalFrom: string | undefined
+
+            for (const part of parts) {
+                const provisional = part.meta?.freshness?.provisionalFrom
+                if (
+                    provisional !== undefined &&
+                    (minProvisionalFrom === undefined || provisional < minProvisionalFrom)
+                ) {
+                    minProvisionalFrom = provisional
+                }
+                const payload = part.payload
+                if (!Array.isArray(payload)) {
+                    throw new InsightError(
+                        'HISTORY_CORRUPT',
+                        'History contains invalid Metric rows',
+                    )
+                }
+                const start = Math.max(from, Date.parse(part.range.from))
+                const end = Math.min(to, Date.parse(part.range.to))
+                for (let rowIndex = 0; rowIndex < payload.length; rowIndex += 1) {
+                    const row: unknown = payload[rowIndex]
+                    if (!Array.isArray(row) || row.length !== width || typeof row[0] !== 'string') {
+                        throw new InsightError(
+                            'HISTORY_CORRUPT',
+                            'History contains invalid Metric rows',
+                        )
+                    }
+                    const rowTime = Date.parse(row[0])
+                    if (!Number.isFinite(rowTime)) {
+                        throw new InsightError(
+                            'HISTORY_CORRUPT',
+                            'History contains invalid Metric rows',
+                        )
+                    }
+                    if (rowTime < start || rowTime >= end) continue
+
+                    if (withAggregate) {
+                        aggCount += 1
+                        accumulateRow(aggSums!, aggHas!, row, storedStart, storedCount)
+                    }
+
+                    if (groups) {
+                        const time =
+                            query.grain === 'auto'
+                                ? undefined
+                                : query.grain === grain
+                                  ? row[0].length === 24 && row[0].charCodeAt(23) === 90
+                                      ? row[0]
+                                      : new Date(rowTime).toISOString()
+                                  : utcBucketStart(rowTime, query.grain)
+                        let key = time ?? ''
+                        if (dimCount === 1) {
+                            const value = asDimensionValue(row[dimIndices[0]!])
+                            key = `${key}\0${typeof value === 'string' ? `\x01${value}` : String(value)}`
+                        } else if (dimCount > 1) {
+                            key = `${key}\0${JSON.stringify(dimIndices.map((col) => asDimensionValue(row[col])))}`
+                        }
+                        let group = groups.get(key)
+                        if (!group) {
+                            let pointDimensions: Record<string, DimensionValue> | undefined
+                            if (dimCount > 0) {
+                                pointDimensions = {}
+                                for (let d = 0; d < dimCount; d += 1) {
+                                    pointDimensions[query.dimensions[d]!] = asDimensionValue(
+                                        row[dimIndices[d]!],
+                                    )
+                                }
+                            }
+                            group = {
+                                count: 0,
+                                has: new Uint8Array(storedCount),
+                                point: {
+                                    ...(pointDimensions ? { dimensions: pointDimensions } : {}),
+                                    ...(time ? { time } : {}),
+                                },
+                                sums: new Float64Array(storedCount),
+                            }
+                            groups.set(key, group)
+                        }
+                        group.count += 1
+                        accumulateRow(group.sums, group.has, row, storedStart, storedCount)
+                    }
+                }
+            }
+
+            const sorted = groups
+                ? [...groups].toSorted(([left], [right]) => compareStrings(left, right))
+                : undefined
+            const rows = sorted?.slice(0, query.limit).map(([, group]) => ({
+                ...group.point,
+                values: resolveValues(query.metrics, group.count, group.sums, group.has),
+            }))
+
+            return {
+                data: {
+                    ...(withAggregate
+                        ? { aggregate: resolveValues(query.metrics, aggCount, aggSums!, aggHas!) }
+                        : {}),
+                    ...(rows ? { rows } : {}),
+                },
+                meta: {
+                    ...(minProvisionalFrom
+                        ? { freshness: { provisionalFrom: minProvisionalFrom } }
+                        : {}),
+                    temporal: {
+                        bucketTimezone: timezone,
+                        ...(query.grain === 'auto' ? {} : { grain: query.grain }),
+                    },
+                },
+            }
+        },
+        signature: JSON.stringify({ dimensions, grain, metrics: stored, timezone, version: 1 }),
+        store(result) {
+            return (result.data.rows ?? []).map((point): [string, ...DimensionValue[]] => {
+                if (!point.time) {
+                    throw new InsightError('HISTORY_CORRUPT', 'Captured Metric rows require time')
+                }
+                return [
+                    point.time,
+                    ...dimensions.map((dimension) => point.dimensions?.[dimension] ?? null),
+                    ...stored.map((metric) => point.values[metric] ?? null),
+                ]
+            })
+        },
+        timezone,
+    }
+}
+
+const accumulateRow = (
+    sums: Float64Array,
+    has: Uint8Array,
+    row: readonly unknown[],
+    storedStart: number,
+    storedCount: number,
+): void => {
+    for (let slot = 0; slot < storedCount; slot += 1) {
+        const value: unknown = row[storedStart + slot]
+        if (typeof value === 'number') {
+            sums[slot]! += value
+            has[slot] = 1
+        }
+    }
+}
+
+const asDimensionValue = (value: unknown): DimensionValue =>
+    typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
+        ? value
+        : null

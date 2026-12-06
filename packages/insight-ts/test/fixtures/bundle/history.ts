@@ -1,17 +1,12 @@
 import { createHistory } from 'insight-ts/history'
 
-const repository = {
-    coverage: async () => [],
-    delete: async () => {},
-    read: async () => {
-        const segments: never[] = []
-        return Object.assign(segments, { segments })
-    },
-    replace: async () => {},
-    write: async () => {},
+const items = new Map<string, unknown>()
+const storage = {
+    getItem: (key: string) => items.get(key) ?? null,
+    removeItem: (key: string) => void items.delete(key),
+    setItem: (key: string, value: object) => void items.set(key, value),
 }
-const historyOptions = { repository, sources: ['app.metrics'] }
 
 Object.assign(globalThis, {
-    __insightBundleFixture: createHistory(historyOptions),
+    __insightBundleFixture: createHistory({ storage }),
 })

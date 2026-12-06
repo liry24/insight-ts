@@ -1,28 +1,45 @@
 <script setup lang="ts">
-const { copied, copy } = useClipboard()
+type PackageManager = 'bun' | 'npm' | 'pnpm' | 'yarn'
 
-type packageManager = 'npm' | 'pnpm' | 'bun' | 'yarn'
-const packageManagers: Record<packageManager, { label: string; icon: string; install: string }> = {
-    npm: { label: 'npm', icon: 'simple-icons:npm', install: 'npm i' },
-    pnpm: { label: 'pnpm', icon: 'simple-icons:pnpm', install: 'pnpm add' },
-    bun: { label: 'Bun', icon: 'simple-icons:bun', install: 'bun add' },
-    yarn: { label: 'yarn', icon: 'simple-icons:yarn', install: 'yarn add' },
+const packageManagers: Record<PackageManager, { icon: string; install: string; label: string }> = {
+    npm: { icon: 'simple-icons:npm', install: 'npm i', label: 'npm' },
+    pnpm: { icon: 'simple-icons:pnpm', install: 'pnpm add', label: 'pnpm' },
+    bun: { icon: 'simple-icons:bun', install: 'bun add', label: 'Bun' },
+    yarn: { icon: 'simple-icons:yarn', install: 'yarn add', label: 'Yarn' },
 }
-const selectPM = ref<packageManager>('npm')
+
+const selectPM = ref<PackageManager>('npm')
+const copied = ref(false)
+let resetTimer: ReturnType<typeof setTimeout> | undefined
+
 const displayCommand = computed(() => `${packageManagers[selectPM.value].install} insight-ts`)
+
+const copyCommand = async (text: string) => {
+    if (!navigator.clipboard) return
+    await navigator.clipboard.writeText(text)
+    copied.value = true
+    clearTimeout(resetTimer)
+    resetTimer = setTimeout(() => {
+        copied.value = false
+    }, 2000)
+}
 
 const ecosystem = [
     {
-        name: 'Cloudflare',
         icon: 'simple-icons:cloudflare',
-        kind: 'Web Analytics, Analytics Engine',
+        kind: 'Web Analytics, Analytics Engine, Workers Observability',
+        name: 'Cloudflare',
     },
-    { name: 'Search Console', icon: 'simple-icons:google', kind: 'Search Metrics' },
+    {
+        icon: 'simple-icons:google',
+        kind: 'Search Analytics Metrics',
+        name: 'Google Search Console',
+    },
 ]
 </script>
 
 <template>
-    <section class="border-b border-default">
+    <section class="border-default border-b">
         <UContainer class="py-20 sm:py-28 lg:py-36">
             <div class="mx-auto max-w-5xl text-center">
                 <UBadge
@@ -43,11 +60,11 @@ const ecosystem = [
                     class="text-muted mx-auto mt-7 max-w-3xl text-lg leading-8 text-pretty sm:text-xl"
                 >
                     Insight.ts is a TypeScript SDK for querying analytics, observability, and
-                    application data. Each Provider keeps its own metrics, limits, and metadata.
+                    application data. Each provider keeps its own metrics, limits, and metadata.
                 </p>
 
                 <div class="mt-10 flex flex-col items-center justify-center gap-3 sm:flex-row">
-                    <div class="relative group">
+                    <div class="group relative">
                         <UButton
                             :label="displayCommand"
                             :trailing-icon="copied ? 'mingcute:check-line' : 'mingcute:copy-2-line'"
@@ -59,14 +76,16 @@ const ecosystem = [
                                 trailingIcon: 'size-4.5',
                             }"
                             class="rounded-full px-6 py-3 font-mono"
-                            @click="copy(displayCommand)"
+                            @click="copyCommand(displayCommand)"
                         />
 
                         <div
-                            class="absolute inset-x-0 pt-2 opacity-0 group-hover:opacity-100 transition-opacity"
+                            class="absolute inset-x-0 flex justify-center gap-1 pt-2 opacity-0 transition-opacity group-focus-within:opacity-100 group-hover:opacity-100"
                         >
                             <UButton
                                 v-for="(pm, key) in packageManagers"
+                                :key="key"
+                                :aria-label="`Use ${pm.label}`"
                                 :icon="pm.icon"
                                 variant="link"
                                 color="neutral"
@@ -91,7 +110,7 @@ const ecosystem = [
             </div>
         </UContainer>
 
-        <div class="border-t border-default">
+        <div class="border-default border-t">
             <UContainer class="py-8 sm:py-10">
                 <p
                     class="text-dimmed mb-6 text-center text-xs font-medium tracking-[0.2em] uppercase"

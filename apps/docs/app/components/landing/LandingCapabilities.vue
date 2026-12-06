@@ -1,70 +1,69 @@
 <script setup lang="ts">
 const inferredTypes = [
-    { label: 'capability', value: "'metrics'" },
-    { label: 'query', value: "MetricQuery<'pageViews' | 'visits'>" },
-    { label: 'metrics', value: "'pageViews' | 'visits'" },
-    { label: 'result', value: "QueryResult<MetricData<'pageViews' | 'visits'>>" },
+    { label: 'aggregate', value: '{ pageViews: number | null; visits: number | null }' },
+    { label: 'rows', value: "readonly MetricPoint<'pageViews' | 'visits'>[]" },
+    { label: 'meta', value: 'MetricMeta & { quality?: QueryQuality; queriedAt: string }' },
 ]
 
 const principles = [
     {
         title: 'Provider-aware',
-        description: 'Sampling, freshness, and quality stay visible on each result.',
+        description: 'Sampling, freshness, and quality metadata stay visible on every result.',
         icon: 'mingcute:layers-line',
     },
     {
         title: 'Typed end to end',
         description:
-            'Configured canonical metrics and dimensions stay typed through one execution.',
+            'Configured metrics and dimensions are inferred from your providers without extra generics.',
         icon: 'mingcute:code-line',
     },
     {
         title: 'Optional by design',
         description:
-            'Core imports no Provider, History engine, framework, runtime, CSS, or renderer you did not choose.',
+            'Core has zero runtime dependencies and excludes providers, History, Nuxt, and OpenTelemetry until imported.',
         icon: 'mingcute:checkbox-line',
     },
 ]
 </script>
 
 <template>
-    <section class="border-b border-default py-20 sm:py-28">
+    <section class="border-default border-b py-20 sm:py-28">
         <UContainer>
             <div class="grid items-start gap-12 lg:grid-cols-[0.85fr_1.15fr] lg:gap-20">
                 <div class="lg:sticky lg:top-28">
                     <p class="text-dimmed text-sm font-medium tracking-wide uppercase">
-                        Typed capability
+                        Typed queries
                     </p>
                     <h2
                         class="text-highlighted mt-4 text-4xl leading-tight font-semibold tracking-tight text-balance sm:text-5xl"
                     >
-                        Queries that keep Provider details visible.
+                        Queries that keep provider details visible.
                     </h2>
                     <p class="text-muted mt-6 text-lg leading-8">
                         Providers expose different capabilities. Insight.ts keeps those differences
                         in the typed query instead of hiding them behind a generic dashboard API.
                     </p>
                     <p class="text-muted mt-4 leading-7">
-                        Insight.ts derives each canonical query from all configured adapters while
-                        keeping Provider routing internal.
+                        Supported metrics, dimensions, and filter operators are derived from all
+                        configured adapters while provider routing stays internal.
                     </p>
                 </div>
 
-                <div class="overflow-hidden rounded-2xl border border-default bg-muted/30">
-                    <div class="flex items-center gap-2 border-b border-default px-5 py-3">
-                        <span class="size-2 rounded-full bg-muted" />
-                        <span class="size-2 rounded-full bg-muted" />
-                        <span class="size-2 rounded-full bg-muted" />
+                <div class="border-default bg-muted/30 overflow-hidden rounded-2xl border">
+                    <div class="border-default flex items-center gap-2 border-b px-5 py-3">
+                        <span class="bg-muted size-2 rounded-full" />
+                        <span class="bg-muted size-2 rounded-full" />
+                        <span class="bg-muted size-2 rounded-full" />
                         <span class="text-dimmed ml-2 font-mono text-xs">traffic.ts</span>
                     </div>
                     <pre
-                        class="m-0 overflow-x-auto bg-default/70 p-5 font-mono text-sm leading-7 sm:p-7"
+                        class="bg-default/70 m-0 overflow-x-auto p-5 font-mono text-sm leading-7 sm:p-7"
                     ><code><span class="text-dimmed">const</span> traffic = <span class="text-dimmed">await</span> insight.metrics({
-        metrics: [<span class="text-highlighted">'pageViews'</span>, <span class="text-highlighted">'visits'</span>],
-        time: { ...range, grain: <span class="text-highlighted">'day'</span> },
+    metrics: [<span class="text-highlighted">'pageViews'</span>, <span class="text-highlighted">'visits'</span>],
+    time: { ...range, grain: <span class="text-highlighted">'day'</span> },
 })</code></pre>
 
-                    <dl class="divide-y divide-default border-t border-default">
+                    <dl class="divide-default border-default divide-y border-t">
                         <div
                             v-for="item in inferredTypes"
                             :key="item.label"
@@ -83,11 +82,11 @@ const principles = [
                 </div>
             </div>
 
-            <div class="mt-20 grid gap-4 md:grid-cols-3 sm:mt-28">
+            <div class="mt-20 grid gap-4 sm:mt-28 md:grid-cols-3">
                 <article
                     v-for="principle in principles"
                     :key="principle.title"
-                    class="rounded-2xl border border-default p-6 sm:p-7"
+                    class="border-default rounded-2xl border p-6 sm:p-7"
                 >
                     <UIcon :name="principle.icon" class="text-highlighted size-6" />
                     <h3 class="text-highlighted mt-8 text-xl font-semibold">

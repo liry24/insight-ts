@@ -1,41 +1,20 @@
 ---
 name: insight-ts-development
-description: Implement, review, or extend Insight.ts core queries, Providers, History, browser relay, Nitro/Nuxt integrations, and package exports without breaking its architectural boundaries.
+description: Implement, review, or extend Insight.ts core queries, Providers, History, events and the browser relay, the Nuxt module, and package exports without breaking its architectural boundaries.
 ---
 
 # Insight.ts development
 
-Use this skill for work in this repository that changes Insight.ts behavior or public APIs.
+Read `AGENTS.md`, `docs/architecture.md`, `UPSTREAM.md`, and the target package entrypoint before changing Insight.ts behavior or public APIs; follow the design, dependency, and testing rules in `AGENTS.md` and `packages/insight-ts/test/README.md`.
 
-## Work from the contract inward
+## Workflow
 
-1. Read `AGENTS.md`, `docs/architecture.md`, and the package entry point involved in the change.
-2. Trace the public contract through its implementation, tests, documentation, and export surface.
-3. Reuse existing contracts and runtime-native primitives before adding code or dependencies.
-4. Implement the smallest real capability without speculative interfaces or compatibility aliases.
-5. Update `docs/architecture.md` in the same change whenever architecture or an invariant changes.
-6. Add dependencies only with `bun add`; never type dependency versions into a manifest.
+1. Trace every contract change from the public entrypoint through implementation, tests, `docs/architecture.md`, `apps/docs`, and `README.md`.
+2. Reuse core primitives (`core/shared.ts`, `core/records.ts`, `core/errors.ts`, `core/zoned.ts`) and runtime-native Web APIs before adding helpers or dependencies.
+3. Implement only real capabilities without speculative options or compatibility shims.
 
-## Git and pull requests
+## Git and verification
 
-- Start ordinary work branches from `main`, open a reviewable GitHub PR, and squash merge by
-  default.
-- Use a descriptive Conventional Commits PR title (`feat:`, `fix:`, `perf:`, `refactor:`, `docs:`,
-  or `chore:`) that is suitable as the commit message left on `main` after squashing.
-- Target `main` unless the work is an explicit stacked PR. For a stack, branch the first PR from
-  `main` and each later PR from its immediate predecessor.
-- After a preceding PR is squash merged, rebase or retarget later branches as needed and verify
-  that each PR contains only its own change.
-
-## Verification
-
-Run `bun run format:check` for documentation-only changes. Otherwise run the narrowest relevant
-test while iterating and `bun run check` before handoff. Follow the suite responsibilities in
-`docs/architecture.md` and `packages/insight-ts/test/README.md`. For package surface changes, also
-inspect the packed tarball and test its exported entry points.
-
-## Documentation follow-through
-
-Before handoff, check whether the implementation changes public API, configuration, behavior,
-entrypoints, UI components, Providers, or Integrations. Update `apps/docs` in the same change and
-update the README where the user-facing contract changed; do not defer documentation work.
+- Branch from `main`, use Conventional Commits PR titles (`feat:`, `fix:`, `perf:`, `refactor:`, `docs:`, `chore:`), and target squash merge. For stacked PRs, stack sequentially and rebase cleanly after predecessor merges.
+- Run `bun run format:check` for docs-only changes; otherwise run targeted Vitest files while iterating and `bun run check` (`format:check`, `build:sdk`, `lint`, `workspace:check`, `unused`, `typecheck`, `test`, `build:docs`, `test:consumers`) before handoff.
+- Inspect the packed tarball and `test-consumers` output whenever package exports or build outputs change.

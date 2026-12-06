@@ -1,54 +1,26 @@
 # Insight.ts development
 
-The governing product principle is:
-
 > Broadly designed, narrowly implemented, minimally configured, runtime-native.
 
-Consider future provider shapes before fixing a public contract, but never add unused abstractions
-for hypothetical capabilities. Users should provide only information the SDK cannot derive.
+Design for plausible future Provider shapes without adding speculative abstractions; ask callers only for inputs the SDK cannot derive.
 
-## Commands and dependencies
+## Design and architecture
 
-- This is a Bun workspace. Use `bun ci` to reproduce the lockfile.
-- Add every dependency with `bun add` from the workspace that owns it. Do not hand-edit
-  dependency fields in `package.json`.
-- Renovate is the narrow exception: its native Bun manager updates manifests and regenerates
-  the existing lockfile with the pinned Bun in the same PR. Rebase onto the latest base before
-  regeneration; never resolve lock conflicts by deleting the lockfile. Frozen installation
-  and `bun run check` must pass. Keep Bun upgrades manual and update `packageManager` and all
-  hard-coded CI Bun versions together, including minimum-peer consumer verification.
-- Run `bun run format:check` for documentation-only changes. Run `bun run check` before handing
-  off changes that affect source, configuration, packaging, or generated output.
+`docs/architecture.md` defines the authoritative invariants and boundaries; read it before changing public contracts, Providers, History, integrations, packaging, or release mechanics, and update it in the same change.
 
-## Architecture
+- **Web standards first.** Keep `packages/insight-ts` free of runtime dependencies; accept minimal structural interfaces (Standard Schema, `getItem`/`setItem`/`removeItem` KV, Web `Request`) over library lock-in.
+- **Minimal, explicit surface.** Keep public exports small, validate configuration at boundaries, and never surface bare `TypeError`/`RangeError` for user input.
+- **One config point.** Configure Providers per client/Scope (`server/insight.config.ts` in Nuxt); application code invokes capability methods only.
+- **Clock and runtime discipline.** Never read `Date.now()` for logical time (use `createInsight({ now })`). Write server integration against `nuxt/server` and Nitro 3, keeping Nitro 2 differences confined to generated imports. Preserve sampling, freshness, incomplete-data warnings, and exact History materialization semantics.
+- **Upstream workarounds.** Record every upstream workaround in `UPSTREAM.md` with affected files and its removal condition.
 
-`docs/architecture.md` is the single source of truth for the current architecture. Read it before
-changing public API, Provider, History, Integration, UI Core, packaging, testing strategy, or
-Release behavior. Update it in the same change whenever architecture or an invariant changes.
+## Dependencies and verification
 
-- Trace a public contract through its implementation, tests, documentation, and package entry.
-- Keep public exports small and implementation mechanics internal.
-- Prefer host-native primitives and the smallest implementation required by a real capability.
-- Preserve trust-boundary validation and Provider Quality, freshness, and History Fidelity.
+- **Bun workspace.** Reproduce the lockfile with `bun ci`. Add or remove dependencies only via `bun add` / `bun remove` in the owning workspace. (Renovate updates manifests and regenerates `bun.lock` with the pinned Bun after rebasing; never delete `bun.lock` to resolve conflicts.) Keep manual Bun upgrades synchronized across `packageManager` and CI workflows.
+- **Verification.** Run `bun run format:check` for docs-only changes and `bun run check` before handing off source, config, packaging, or generated-output changes.
 
-## Testing
+## Testing and documentation
 
-- Follow the suite responsibilities in `docs/architecture.md` and
-  `packages/insight-ts/test/README.md`.
-- Test observable behavior, external I/O counts, packed-package consumption, and trust boundaries.
-- Do not substitute source-shape assertions for behavior tests. Verify the values and errors a
-  consumer actually receives.
-- A query must not issue I/O per result row, metric, or dimension value.
-- Tests use deterministic fixtures by default. Live provider tests must be explicit opt-ins.
-
-## Licensing
-
-The project is MIT licensed. Verify runtime dependency licenses before adding them, prefer
-permissive licenses, and preserve required notices when deriving substantial third-party code.
-Provider API terms and software licenses are separate concerns.
-
-## Documentation
-
-- When a change affects public API, configuration, behavior, entrypoints, UI components, Providers,
-  or Integrations, update `apps/docs` in the same change and update the README when it is affected.
-  Do not defer documentation updates to separate work.
+- Follow `packages/insight-ts/test/README.md`. Assert observable outputs, error codes, packed consumer compatibility, trust boundaries, and I/O counts (never source shape, and never I/O per row/metric/dimension). Default tests use deterministic fixtures; live Provider checks are explicit opt-ins.
+- **MIT license hygiene.** Verify dependency licenses before adding tooling or dependencies, and preserve required notices when deriving third-party code.
+- Update `apps/docs` and affected `README.md` files in the same change whenever public API, configuration, entrypoints, Providers, or integrations change.

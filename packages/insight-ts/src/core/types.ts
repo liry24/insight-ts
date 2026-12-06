@@ -12,16 +12,14 @@ export interface QueryQuality {
     partial?: boolean
     sampled?: boolean
     sampleRate?: number
+    /** Where the data came from when History took part in the query. */
+    source?: 'history' | 'live' | 'mixed'
     thresholded?: boolean
     warnings?: readonly Warning[]
 }
 
 declare const cursorBrand: unique symbol
 export type InsightCursor = string & { readonly [cursorBrand]?: never }
-
-interface CapabilityResultContribution {
-    quality?: QueryQuality
-}
 
 export interface QueryPagination {
     next: InsightCursor
@@ -47,6 +45,8 @@ export interface AdapterExecutionResult<TData, TMeta extends object = Record<nev
 
 export interface AdapterExecutionContext {
     adapter: string
+    /** The client clock from `createInsight({ now })`. */
+    now(): Date
     provider: string
     scope: string
     signal?: AbortSignal
@@ -86,7 +86,7 @@ export interface CapabilityExecutionResult<
     TData = unknown,
     TMeta extends object = object,
 > extends AdapterExecutionResult<TData, TMeta> {
-    contributions?: readonly CapabilityResultContribution[]
+    contributions?: readonly { quality?: QueryQuality }[]
 }
 
 export interface CapabilityContract<TName extends string = string, TNormalized = unknown> {
@@ -105,49 +105,52 @@ export interface CapabilityContract<TName extends string = string, TNormalized =
 export interface CapabilityAdapterDefinition<
     TName extends string = string,
     TSchema extends CapabilitySchemaShape = CapabilitySchemaShape,
-    TQuery = unknown,
-    TNormalized = TQuery,
+    TNormalized = unknown,
     TData = unknown,
     TMeta extends object = Record<never, never>,
 > {
-    readonly [adapterDefinitionType]?: {
-        data: TData
-        meta: TMeta
-        normalized: TNormalized
-        query: TQuery
-        schema: TSchema
-    }
+    readonly [adapterDefinitionType]?: TSchema
     readonly contract: CapabilityContract<TName, TNormalized>
     execute(
         query: TNormalized,
         context: AdapterExecutionContext,
     ): Awaitable<AdapterExecutionResult<TData, TMeta>>
-    key(query: TNormalized): string
     materialize?: HistoryMaterializer<TNormalized, TData, TMeta>
-    normalize(query: TQuery): TNormalized
 }
 
+/** Time buckets History stores. Partitions span one day of hours or one month of days. */
+export type HistoryGrain = 'day' | 'hour'
+
+/** One time slice of History input: a stored partition or a live result for an uncovered range. */
+export interface HistoryPart<TMeta extends object = object> {
+    meta?: TMeta
+    payload: unknown
+    quality?: QueryQuality
+    /** The range this part answers. Restoration keeps only the payload inside it. */
+    range: TimeRange
+}
+
+/**
+ * How a capability stores and restores History. A materializer captures time-bucketed data in one
+ * fixed shape; `signature` identifies that shape, so a changed shape starts new History.
+ */
 export interface HistoryMaterializer<
     TQuery = unknown,
     TData = unknown,
     TMeta extends object = object,
 > {
     capture(range: TimeRange): TQuery
-    continue?(query: TQuery, nativeCursor: string): TQuery
-    cursor?(query: TQuery): string | undefined
-    itemId(item: unknown, index: number): string
-    items(data: TData): readonly unknown[]
-    isCompatible?(query: TQuery, segments: readonly { meta?: TMeta; range: TimeRange }[]): boolean
-    limit?(query: TQuery): number | undefined
-    materialize(
-        query: TQuery,
-        items: readonly unknown[],
-        segments: readonly { meta?: TMeta; range: TimeRange }[],
-    ): AdapterExecutionResult<TData, TMeta>
-    partitionMs?: number
+    readonly grain: HistoryGrain
+    /** The range History can answer for `query`, or `undefined` when only the live Provider can. */
     range(query: TQuery): TimeRange | undefined
-    read: 'all' | 'bounded'
-    sortKey(item: unknown): string
+    restore(
+        query: TQuery,
+        parts: readonly HistoryPart<TMeta>[],
+    ): AdapterExecutionResult<TData, TMeta>
+    readonly signature: string
+    /** Convert a captured result to a JSON payload. */
+    store(result: AdapterExecutionResult<TData, TMeta>): unknown
+    readonly timezone: string
 }
 
 export type CapabilityAdapters = Readonly<Record<string, unknown>>
@@ -166,12 +169,14 @@ export interface Instrumentation {
     ): Awaitable<T>
 }
 
+export type EventValue = boolean | number | string | null
+
 export interface Event {
     context?: { spanId?: string; traceId?: string }
     id: string
     name: string
-    origin: 'client' | 'import' | 'server'
-    properties: Readonly<Record<string, unknown>>
+    origin: 'client' | 'server'
+    properties: Readonly<Record<string, EventValue>>
     timestamp: string
 }
 
@@ -188,13 +193,32 @@ export interface ProviderDefinition<
     id: TId
 }
 
-export type Provider = ProviderDefinition
-
-export type EventProperty = 'boolean' | 'number' | 'string' | readonly string[]
-
-export interface EventDefinition {
-    properties?: Readonly<Record<string, EventProperty>>
+/**
+ * The Standard Schema v1 interface (https://standardschema.dev). Valibot, Zod, ArkType, and other
+ * libraries implement it, so their schemas define event properties directly.
+ */
+export interface StandardSchemaV1<Input = unknown, Output = Input> {
+    readonly '~standard': {
+        readonly types?: { readonly input: Input; readonly output: Output } | undefined
+        readonly validate: (
+            value: unknown,
+        ) => StandardSchemaResult<Output> | Promise<StandardSchemaResult<Output>>
+        readonly vendor: string
+        readonly version: 1
+    }
 }
+
+export type StandardSchemaResult<Output> =
+    | { readonly issues?: undefined; readonly value: Output }
+    | {
+          readonly issues: readonly {
+              readonly message: string
+              readonly path?: readonly (PropertyKey | { readonly key: PropertyKey })[] | undefined
+          }[]
+      }
+
+/** A Standard Schema for the event properties, or `true` for an event without properties. */
+export type EventDefinition = StandardSchemaV1 | true
 
 export type EventDefinitions = Readonly<Record<string, EventDefinition>>
 
@@ -207,22 +231,20 @@ export type EventName<TSchema extends InsightSchema> = Extract<
     string
 >
 
-type EventPropertyValue<T> = T extends readonly (infer TValue)[]
-    ? TValue
-    : T extends 'number'
-      ? number
-      : T extends 'boolean'
-        ? boolean
-        : string
+/** The properties an application passes for one event definition. */
+export type EventInput<TDefinition> = TDefinition extends StandardSchemaV1
+    ? NonNullable<TDefinition['~standard']['types']>['input']
+    : Record<never, never>
+
+/** Event names mapped to their input properties, as the browser client accepts them. */
+export type EventInputs<TEvents extends EventDefinitions | undefined> = {
+    readonly [TName in keyof NonNullable<TEvents>]: EventInput<NonNullable<TEvents>[TName]>
+}
 
 export type EventProperties<
     TSchema extends InsightSchema,
     TName extends EventName<TSchema>,
-> = NonNullable<TSchema['events']>[TName] extends {
-    properties: infer TProperties extends Readonly<Record<string, EventProperty>>
-}
-    ? { readonly [TKey in keyof TProperties]: EventPropertyValue<TProperties[TKey]> }
-    : Record<never, never>
+> = EventInput<NonNullable<TSchema['events']>[TName]>
 
 export interface RuntimeAdapter {
     definition: CapabilityAdapterDefinition
@@ -231,6 +253,11 @@ export interface RuntimeAdapter {
     provider: ProviderDefinition
     scope: string
 }
+
+export type AdapterExecute = (
+    query: unknown,
+    context: AdapterExecutionContext,
+) => Promise<AdapterExecutionResult<unknown, object>>
 
 export interface AdapterRequest {
     query: unknown
@@ -242,23 +269,20 @@ export interface QueryExecutionOptions {
 }
 
 export interface HistoryRuntimeContext {
+    adapters: readonly RuntimeAdapter[]
+    /** Execute live adapter requests through the client scheduler. */
     execute(
         requests: readonly AdapterRequest[],
         options?: QueryExecutionOptions,
     ): Promise<readonly AdapterExecutionResult<unknown, object>[]>
     instrumentation?: Instrumentation
     now(): Date
-    sources: readonly RuntimeAdapter[]
 }
 
-export type HistoryRuntime<TController extends object = object> = TController & {
-    handles(source: RuntimeAdapter, query: unknown): boolean
-    query(
-        source: RuntimeAdapter,
-        query: unknown,
-        live: () => Promise<AdapterExecutionResult<unknown, object>>,
-        options?: QueryExecutionOptions,
-    ): Promise<AdapterExecutionResult<unknown, object>>
+export interface HistoryRuntime<TController extends object = object> {
+    controller: TController
+    /** Return an execute function that serves `adapter` from History, or `undefined` to leave it live. */
+    wrap(adapter: RuntimeAdapter): AdapterExecute | undefined
 }
 
 export interface HistoryExtension<TController extends object = object> {
@@ -279,10 +303,8 @@ export interface CreateInsightOptions<
     scopes?: TScopes
 }
 
-type ProviderUnion<TProviders extends readonly ProviderDefinition[]> = TProviders[number]
-
 type AdapterUnion<TProviders extends readonly ProviderDefinition[]> =
-    ProviderUnion<TProviders> extends infer TProvider
+    TProviders[number] extends infer TProvider
         ? TProvider extends { adapters?: infer TAdapters extends CapabilityAdapters }
             ? TAdapters[Extract<keyof TAdapters, string>]
             : never
@@ -292,7 +314,6 @@ type SchemaOf<TAdapter> =
     TAdapter extends CapabilityAdapterDefinition<
         infer _TName,
         infer TSchema,
-        infer _TQuery,
         infer _TNormalized,
         infer _TData,
         infer _TMeta
@@ -365,12 +386,13 @@ type DataForQuery<TSchema, TName extends string, TQuery> = TName extends 'metric
         : DataForSchema<TSchema>
     : DataForSchema<TSchema>
 
-type TrackArguments<
-    TSchema extends InsightSchema,
-    TName extends EventName<TSchema>,
-> = keyof EventProperties<TSchema, TName> extends never
+type TrackArguments<TSchema extends InsightSchema, TName extends EventName<TSchema>> = NonNullable<
+    TSchema['events']
+>[TName] extends true
     ? []
-    : [properties: EventProperties<TSchema, TName>]
+    : Record<never, never> extends EventProperties<TSchema, TName>
+      ? [properties?: EventProperties<TSchema, TName>]
+      : [properties: EventProperties<TSchema, TName>]
 
 type CapabilityMethod<TAdapters, TName extends string> = <
     const TQuery extends QueryForSchema<SchemaFor<TAdapters, TName>>,
@@ -392,14 +414,10 @@ type CapabilityMethods<TProviders extends readonly ProviderDefinition[]> = {
     >
 }
 
-type ScopedInsightClient<
+export type ScopedInsightClient<
     TOptions extends CreateInsightOptions,
     TProviders extends readonly ProviderDefinition[],
 > = CapabilityMethods<TProviders> & {
-    next<TResult extends QueryResult<object, object>>(
-        result: TResult,
-        options?: QueryExecutionOptions,
-    ): Promise<TResult>
     track<TName extends EventName<TOptions>>(
         name: TName,
         ...arguments_: TrackArguments<TOptions, TName>
@@ -423,6 +441,3 @@ export type InsightClient<TOptions extends CreateInsightOptions> =
         (TOptions extends { history: HistoryExtension<infer TController> }
             ? { history: TController }
             : {})
-
-// Internal alias keeps the existing History implementation isolated.
-export type RuntimeSource = RuntimeAdapter

@@ -1,49 +1,58 @@
+import * as v from 'valibot'
 import { describe, expect, it, vi } from 'vitest'
 
 import { createInsight, ProviderError } from '../src/core/index.ts'
-import { CloudflareApiError, cloudflare } from '../src/providers/cloudflare/index.ts'
+import {
+    cloudflareAnalyticsEngine,
+    cloudflareWebAnalytics,
+    cloudflareWorkersObservability,
+} from '../src/providers/cloudflare/index.ts'
 
 const time = {
     from: '2026-08-01T00:00:00.000Z',
     grain: 'hour' as const,
     to: '2026-08-02T00:00:00.000Z',
 }
+const now = () => new Date('2026-08-02T00:00:00.000Z')
 
 describe('Cloudflare adapters', () => {
     it('exposes adapters and rejects missing credentials before network I/O', async () => {
         const fetcher = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>()
-        const source = cloudflare({
+        const source = cloudflareWebAnalytics({
             accountId: '',
             apiToken: '',
-            webAnalytics: { fetch: fetcher, siteTag: 'site' },
+            fetch: fetcher,
+            siteTag: 'site',
         }).adapters.webAnalytics
-        const query = source.normalize({ metrics: ['visits'], time })
+        const query = source.contract.normalize({ metrics: ['visits'], time }, [source])
 
         await expect(
             source.execute(query, {
-                adapter: 'cloudflare.webAnalytics',
-                provider: 'cloudflare',
+                adapter: 'cloudflare-web-analytics.webAnalytics',
+                provider: 'cloudflare-web-analytics',
+                now,
                 scope: 'default',
             }),
         ).rejects.toMatchObject({ code: 'CONFIGURATION_MISSING' })
-        const workers = cloudflare({
+        const workers = cloudflareWorkersObservability({
             accountId: '',
             apiToken: '',
-            workersObservability: { fetch: fetcher },
+            fetch: fetcher,
         }).adapters.workersLogs
         await expect(
-            workers.execute(workers.normalize({ time }), {
-                adapter: 'cloudflare.workersLogs',
-                provider: 'cloudflare',
+            workers.execute(workers.contract.normalize({ time }, [workers]), {
+                adapter: 'cloudflare-workers-observability.workersLogs',
+                provider: 'cloudflare-workers-observability',
+                now,
                 scope: 'default',
             }),
         ).rejects.toMatchObject({ code: 'CONFIGURATION_MISSING' })
         expect(fetcher).not.toHaveBeenCalled()
-        expect(cloudflare({ webAnalytics: { siteTag: 'site' } })).toMatchObject({
-            id: 'cloudflare',
+        expect(cloudflareWebAnalytics({ siteTag: 'site' })).toMatchObject({
+            id: 'cloudflare-web-analytics',
             adapters: { webAnalytics: expect.any(Object) },
         })
-        expect(cloudflare({ workersObservability: true }).adapters).toMatchObject({
+        expect(cloudflareWorkersObservability().adapters).toMatchObject({
             workersLogs: expect.any(Object),
             workersMetrics: expect.any(Object),
             workersTraces: expect.any(Object),
@@ -103,15 +112,13 @@ describe('Cloudflare adapters', () => {
                 })
             },
         )
-        const provider = cloudflare({
+        const provider = cloudflareWebAnalytics({
             accountId: 'account',
             apiToken: 'token',
-            webAnalytics: {
-                fetch: fetcher,
-                siteTag: 'site',
-            },
+            fetch: fetcher,
+            siteTag: 'site',
         })
-        const insight = createInsight({ providers: [provider] })
+        const insight = createInsight({ now, providers: [provider] })
         const traffic = await insight.metrics({
             dimensions: ['path'],
             metrics: ['pageViews', 'visits'],
@@ -141,14 +148,14 @@ describe('Cloudflare adapters', () => {
             sampled: true,
             sampleRate: 0.25,
         })
-        expect(() =>
-            provider.adapters.webAnalytics.normalize({
+        await expect(
+            insight.metrics({
                 metrics: ['visits'],
                 time,
                 // @ts-expect-error Web Analytics does not advertise contains
                 where: { country: { contains: 'JP' } },
             }),
-        ).toThrow('does not support operator "contains"')
+        ).rejects.toThrow('does not support operator "contains"')
         expect(fetcher).toHaveBeenCalledOnce()
     })
 
@@ -162,26 +169,33 @@ describe('Cloudflare adapters', () => {
                 return Response.json({ data: { viewer: { accounts: [{ aggregate: [] }] } } })
             },
         )
-        const source = cloudflare({
+        const provider = cloudflareWebAnalytics({
             accountId: 'account',
             apiToken: 'token',
-            webAnalytics: { fetch: fetcher, siteTag: 'site' },
-        }).adapters.webAnalytics
+            fetch: fetcher,
+            siteTag: 'site',
+        })
+        const source = provider.adapters.webAnalytics
         const controller = new AbortController()
-        const query = source.normalize({ metrics: ['visits'], projection: 'aggregate', time })
+        const query = source.contract.normalize(
+            { metrics: ['visits'], projection: 'aggregate', time },
+            [source],
+        )
         await source.execute(query, {
-            adapter: 'cloudflare.webAnalytics',
-            provider: 'cloudflare',
+            adapter: 'cloudflare-web-analytics.webAnalytics',
+            provider: provider.id,
+            now,
             scope: 'default',
             signal: controller.signal,
         })
-        const rejectsActiveUsers = () =>
-            source.normalize({
+        const client = createInsight({ now, providers: [provider] })
+        await expect(
+            client.metrics({
                 // @ts-expect-error online is an app KPI, not a Cloudflare native metric
                 metrics: ['activeUsers'],
                 time,
-            })
-        void rejectsActiveUsers
+            }),
+        ).rejects.toThrow('Unsupported metric: activeUsers')
     })
 
     it('requests only grouped Web Analytics rows for a rows projection', async () => {
@@ -213,11 +227,13 @@ describe('Cloudflare adapters', () => {
             },
         )
         const insight = createInsight({
+            now,
             providers: [
-                cloudflare({
+                cloudflareWebAnalytics({
                     accountId: 'account',
                     apiToken: 'token',
-                    webAnalytics: { fetch: fetcher, siteTag: 'site' },
+                    fetch: fetcher,
+                    siteTag: 'site',
                 }),
             ],
         })
@@ -278,11 +294,13 @@ describe('Cloudflare adapters', () => {
             },
         )
         const insight = createInsight({
+            now,
             providers: [
-                cloudflare({
+                cloudflareWebAnalytics({
                     accountId: 'account',
                     apiToken: 'token',
-                    webAnalytics: { fetch: fetcher, siteTag: 'site' },
+                    fetch: fetcher,
+                    siteTag: 'site',
                 }),
             ],
         })
@@ -334,11 +352,13 @@ describe('Cloudflare adapters', () => {
                 }),
         )
         const insight = createInsight({
+            now,
             providers: [
-                cloudflare({
+                cloudflareWebAnalytics({
                     accountId: 'account',
                     apiToken: 'token',
-                    webAnalytics: { fetch: fetcher, siteTag: 'site' },
+                    fetch: fetcher,
+                    siteTag: 'site',
                 }),
             ],
         })
@@ -382,11 +402,13 @@ describe('Cloudflare adapters', () => {
             },
         )
         const insight = createInsight({
+            now,
             providers: [
-                cloudflare({
+                cloudflareWebAnalytics({
                     accountId: 'account',
                     apiToken: 'token',
-                    webAnalytics: { fetch: fetcher, siteTag: 'site' },
+                    fetch: fetcher,
+                    siteTag: 'site',
                 }),
             ],
         })
@@ -488,12 +510,12 @@ describe('Cloudflare adapters', () => {
                 })
             },
         )
-        const provider = cloudflare({
+        const provider = cloudflareWorkersObservability({
             accountId: 'account',
             apiToken: 'token',
-            workersObservability: { fetch: fetcher },
+            fetch: fetcher,
         })
-        const insight = createInsight({ providers: [provider] })
+        const insight = createInsight({ now, providers: [provider] })
         const where = {
             attributes: {
                 boolEq: true,
@@ -513,7 +535,12 @@ describe('Cloudflare adapters', () => {
             severity: 'error',
         } as const
         const first = await insight.logs({ limit: 2, time, where })
-        const second = await insight.next(first)
+        const second = await insight.logs({
+            cursor: first.meta.pagination!.next,
+            limit: 2,
+            time,
+            where,
+        })
 
         const parameters = recordBody(recordBody(bodies[0]).parameters)
         expect(parameters.filterCombination).toBe('and')
@@ -555,17 +582,24 @@ describe('Cloudflare adapters', () => {
         const source = provider.adapters.workersLogs
         await expect(
             source.execute(
-                source.normalize({
-                    time,
-                    where: { attributes: { mixed: { in: [1, 'two'] } } },
-                }),
+                source.contract.normalize(
+                    {
+                        time,
+                        where: { attributes: { mixed: { in: [1, 'two'] } } },
+                    },
+                    [source],
+                ),
                 {
-                    adapter: 'cloudflare.workersLogs',
+                    adapter: 'cloudflare-workers-observability.workersLogs',
                     provider: provider.id,
+                    now,
                     scope: 'default',
                 },
             ),
-        ).rejects.toThrow('requires one scalar type')
+        ).rejects.toMatchObject({
+            code: 'UNSUPPORTED_OPERATION',
+            message: expect.stringContaining('one scalar type'),
+        })
         expect(fetcher).toHaveBeenCalledTimes(2)
     })
 
@@ -613,12 +647,12 @@ describe('Cloudflare adapters', () => {
                 })
             },
         )
-        const provider = cloudflare({
+        const provider = cloudflareWorkersObservability({
             accountId: 'account',
             apiToken: 'token',
-            workersObservability: { fetch: fetcher },
+            fetch: fetcher,
         })
-        const insight = createInsight({ providers: [provider] })
+        const insight = createInsight({ now, providers: [provider] })
 
         const result = await insight.traces({
             time,
@@ -662,12 +696,21 @@ describe('Cloudflare adapters', () => {
 
         const source = provider.adapters.workersTraces
         await expect(
-            source.execute(source.normalize({ time, where: { status: { in: ['ok', 'error'] } } }), {
-                adapter: 'cloudflare.workersTraces',
-                provider: provider.id,
-                scope: 'default',
-            }),
-        ).rejects.toThrow('supports only eq/ne ok/error')
+            source.execute(
+                source.contract.normalize({ time, where: { status: { in: ['ok', 'error'] } } }, [
+                    source,
+                ]),
+                {
+                    adapter: 'cloudflare-workers-observability.workersTraces',
+                    provider: provider.id,
+                    now,
+                    scope: 'default',
+                },
+            ),
+        ).rejects.toMatchObject({
+            code: 'UNSUPPORTED_OPERATION',
+            message: expect.stringContaining('ok and error'),
+        })
         expect(fetcher).toHaveBeenCalledOnce()
     })
 
@@ -717,11 +760,12 @@ describe('Cloudflare adapters', () => {
             },
         )
         const insight = createInsight({
+            now,
             providers: [
-                cloudflare({
+                cloudflareWorkersObservability({
                     accountId: 'account',
                     apiToken: 'token',
-                    workersObservability: { fetch: fetcher },
+                    fetch: fetcher,
                 }),
             ],
         })
@@ -777,11 +821,12 @@ describe('Cloudflare adapters', () => {
             },
         )
         const insight = createInsight({
+            now,
             providers: [
-                cloudflare({
+                cloudflareWorkersObservability({
                     accountId: 'account',
                     apiToken: 'token',
-                    workersObservability: { fetch: fetcher },
+                    fetch: fetcher,
                 }),
             ],
         })
@@ -820,10 +865,10 @@ describe('Cloudflare adapters', () => {
                 })
             },
         )
-        const source = cloudflare({
+        const source = cloudflareWorkersObservability({
             accountId: 'account',
             apiToken: 'token',
-            workersObservability: { fetch: fetcher },
+            fetch: fetcher,
         }).adapters.workersMetrics
         const cases = [
             ['minute', '2026-08-02T00:00:00.000Z', 1440],
@@ -836,14 +881,18 @@ describe('Cloudflare adapters', () => {
             cases.map(([grain, to]) =>
                 Promise.resolve(
                     source.execute(
-                        source.normalize({
-                            metrics: ['workerInvocations'],
-                            projection: 'rows',
-                            time: { from: time.from, grain, to },
-                        }),
+                        source.contract.normalize(
+                            {
+                                metrics: ['workerInvocations'],
+                                projection: 'rows',
+                                time: { from: time.from, grain, to },
+                            },
+                            [source],
+                        ),
                         {
-                            adapter: 'cloudflare.workersMetrics',
-                            provider: 'cloudflare',
+                            adapter: 'cloudflare-workers-observability.workersMetrics',
+                            provider: 'cloudflare-workers-observability',
+                            now,
                             scope: 'default',
                         },
                     ),
@@ -851,14 +900,18 @@ describe('Cloudflare adapters', () => {
             ),
         )
         await source.execute(
-            source.normalize({
-                metrics: ['workerInvocations'],
-                projection: 'aggregate',
-                time,
-            }),
+            source.contract.normalize(
+                {
+                    metrics: ['workerInvocations'],
+                    projection: 'aggregate',
+                    time,
+                },
+                [source],
+            ),
             {
-                adapter: 'cloudflare.workersMetrics',
-                provider: 'cloudflare',
+                adapter: 'cloudflare-workers-observability.workersMetrics',
+                provider: 'cloudflare-workers-observability',
+                now,
                 scope: 'default',
             },
         )
@@ -903,11 +956,13 @@ describe('Cloudflare adapters', () => {
             },
         )
         const insight = createInsight({
+            now,
             providers: [
-                cloudflare({
+                cloudflareAnalyticsEngine({
                     accountId: 'account',
-                    analyticsEngine: { dataset: 'events', fetch: fetcher },
                     apiToken: 'token',
+                    dataset: 'events',
+                    fetch: fetcher,
                 }),
             ],
         })
@@ -945,33 +1000,39 @@ describe('Cloudflare adapters', () => {
                 })
             },
         )
-        const provider = cloudflare({
+        const provider = cloudflareAnalyticsEngine({
             accountId: 'account',
             apiToken: 'token',
-            analyticsEngine: { dataset: 'events', fetch: fetcher },
+            dataset: 'events',
+            fetch: fetcher,
         })
         const source = provider.adapters.analyticsEngine
+        const client = createInsight({ now, providers: [provider] })
 
-        expect(() =>
-            source.normalize({
+        await expect(
+            client.metrics({
                 metrics: ['events'],
                 time,
                 // @ts-expect-error Analytics Engine advertises equality only
                 where: { name: { ne: 'deploy' } },
             }),
-        ).toThrow('does not support operator "ne"')
+        ).rejects.toThrow('does not support operator "ne"')
         expect(fetcher).not.toHaveBeenCalled()
 
         const result = await source.execute(
-            source.normalize({
-                metrics: ['events'],
-                projection: 'aggregate',
-                time,
-                where: { name: "deploy's" },
-            }),
+            source.contract.normalize(
+                {
+                    metrics: ['events'],
+                    projection: 'aggregate',
+                    time,
+                    where: { name: "deploy's" },
+                },
+                [source],
+            ),
             {
-                adapter: 'cloudflare.analyticsEngine',
+                adapter: 'cloudflare-analytics-engine.analyticsEngine',
                 provider: provider.id,
+                now,
                 scope: 'default',
             },
         )
@@ -982,10 +1043,172 @@ describe('Cloudflare adapters', () => {
     it('keeps Analytics Engine event and query capabilities independent', () => {
         const writeDataPoint =
             vi.fn<(point: { blobs?: string[]; doubles?: number[]; indexes?: string[] }) => void>()
-        const provider = cloudflare({ analyticsEngine: { binding: { writeDataPoint } } })
+        const provider = cloudflareAnalyticsEngine({ binding: { writeDataPoint } })
         expect(provider.events).toBeDefined()
         expect(Object.hasOwn(provider.adapters, 'analyticsEngine')).toBe(false)
-        expect(new CloudflareApiError('Unavailable', 503)).toBeInstanceOf(ProviderError)
+        expect(new ProviderError('cloudflare', 'Unavailable', { status: 503 })).toMatchObject({
+            code: 'PROVIDER_ERROR',
+            provider: 'cloudflare',
+            retryable: true,
+            status: 503,
+        })
+    })
+
+    it('writes Analytics Engine events within the binding limits', async () => {
+        const writeDataPoint =
+            vi.fn<(point: { blobs?: string[]; doubles?: number[]; indexes?: string[] }) => void>()
+        const insight = createInsight({
+            events: { deploy: v.object({ version: v.string() }) },
+            now,
+            providers: [cloudflareAnalyticsEngine({ binding: { writeDataPoint } })],
+        })
+
+        await insight.track('deploy', { version: '1.0.0' })
+        await expect(
+            insight.track('deploy', { version: 'x'.repeat(17 * 1024) }),
+        ).rejects.toMatchObject({ code: 'INVALID_EVENT' })
+
+        expect(writeDataPoint).toHaveBeenCalledOnce()
+        expect(writeDataPoint).toHaveBeenCalledWith({
+            blobs: ['deploy', '{"version":"1.0.0"}', 'server'],
+            indexes: ['name:deploy'],
+        })
+    })
+
+    it('reads Analytics Engine SQL times as UTC and rejects ranges beyond retention', async () => {
+        const fetcher = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
+            async (_input, init) =>
+                // The SQL API formats times without a zone and returns no aggregate row when no
+                // data point matches.
+                Response.json({
+                    data: (typeof init?.body === 'string' ? init.body : '').includes(
+                        'GROUP BY time',
+                    )
+                        ? [{ events: 3, sampleInterval: 1, time: '2026-08-01 00:00:00' }]
+                        : [],
+                }),
+        )
+        const insight = createInsight({
+            now,
+            providers: [
+                cloudflareAnalyticsEngine({
+                    accountId: 'account',
+                    apiToken: 'token',
+                    dataset: 'events',
+                    fetch: fetcher,
+                }),
+            ],
+        })
+
+        const result = await insight.metrics({
+            metrics: ['events'],
+            projection: 'both',
+            time: { ...time, grain: 'day' },
+        })
+        expect(result.aggregate).toEqual({ events: 0 })
+        expect(result.rows).toEqual([{ time: '2026-08-01T00:00:00.000Z', values: { events: 3 } }])
+
+        fetcher.mockClear()
+        await expect(
+            insight.metrics({
+                metrics: ['events'],
+                time: { from: '2026-04-01T00:00:00Z', to: '2026-04-02T00:00:00Z' },
+            }),
+        ).rejects.toMatchObject({ code: 'UNSUPPORTED_OPERATION' })
+        expect(fetcher).not.toHaveBeenCalled()
+    })
+
+    it('maps Workers log levels to canonical severities in both directions', async () => {
+        const bodies: Record<string, unknown>[] = []
+        const fetcher = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
+            async (_input, init) => {
+                bodies.push(requestBody(init?.body))
+                return Response.json({
+                    result: {
+                        events: {
+                            events: [
+                                workersEvent('log', 'log', 4),
+                                workersEvent('warning', 'WARNING', 3),
+                                workersEvent('critical', 'critical', 2),
+                                workersEvent('custom', 'verbose', 1),
+                            ],
+                        },
+                        run: { status: 'COMPLETED' },
+                    },
+                })
+            },
+        )
+        const insight = createInsight({
+            now,
+            providers: [
+                cloudflareWorkersObservability({
+                    accountId: 'account',
+                    apiToken: 'token',
+                    fetch: fetcher,
+                }),
+            ],
+        })
+
+        const result = await insight.logs({ time, where: { severity: { in: ['info', 'warn'] } } })
+
+        expectTelemetryFilters(recordBody(bodies[0]?.parameters).filters, [
+            ['$metadata.level', 'in', 'string', 'info,log,warn,warning'],
+        ])
+        expect(
+            result.logs.map(({ id, severity, severityText }) => ({ id, severity, severityText })),
+        ).toEqual([
+            { id: 'log', severity: 'info', severityText: 'log' },
+            { id: 'warning', severity: 'warn', severityText: 'WARNING' },
+            { id: 'critical', severity: 'fatal', severityText: 'critical' },
+            { id: 'custom', severityText: 'verbose' },
+        ])
+    })
+
+    it('rolls Web Analytics days up into week buckets', async () => {
+        const fetcher = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
+            async (_input, init) => {
+                const body = requestBody(init?.body)
+                expect(body.query).toContain('time: date')
+
+                return Response.json({
+                    data: {
+                        viewer: {
+                            accounts: [
+                                {
+                                    rows: [
+                                        webDay('2026-08-03', 2),
+                                        webDay('2026-08-09', 3),
+                                        webDay('2026-08-10', 4),
+                                    ],
+                                },
+                            ],
+                        },
+                    },
+                })
+            },
+        )
+        const insight = createInsight({
+            now,
+            providers: [
+                cloudflareWebAnalytics({
+                    accountId: 'account',
+                    apiToken: 'token',
+                    fetch: fetcher,
+                    siteTag: 'site',
+                }),
+            ],
+        })
+
+        const result = await insight.metrics({
+            metrics: ['pageViews', 'visits'],
+            projection: 'rows',
+            time: { from: '2026-08-03T00:00:00Z', grain: 'week', to: '2026-08-17T00:00:00Z' },
+        })
+
+        expect(result.rows).toEqual([
+            { time: '2026-08-03T00:00:00.000Z', values: { pageViews: 5, visits: 3 } },
+            { time: '2026-08-10T00:00:00.000Z', values: { pageViews: 4, visits: 3 } },
+        ])
     })
 })
 
@@ -1027,3 +1250,17 @@ const expectTelemetryFilters = (
         ),
     )
 }
+
+/** A Workers Observability event at an hour of 2026-08-01. */
+const workersEvent = (id: string, level: string, hour: number) => ({
+    $metadata: { id, level },
+    timestamp: Date.UTC(2026, 7, 1, hour),
+})
+
+/** A Web Analytics daily row with `count` page views and one fewer visit. */
+const webDay = (date: string, count: number) => ({
+    avg: { sampleInterval: 1 },
+    count,
+    dimensions: { time: date },
+    sum: { visits: count - 1 },
+})

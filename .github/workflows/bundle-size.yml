@@ -2,6 +2,11 @@ name: Consumer bundle size
 
 on:
     pull_request:
+        paths:
+            - packages/insight-ts/**
+            - package.json
+            - bun.lock
+            - .github/workflows/bundle-size.yml
 
 permissions:
     contents: read
@@ -30,7 +35,7 @@ jobs:
                   node-version: 24
             - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
               with:
-                  bun-version: 1.4.2
+                  bun-version: 1.4.5
             - run: bun ci
               working-directory: base
             - run: bun --filter insight-ts build
@@ -41,7 +46,7 @@ jobs:
               working-directory: head
             - name: Measure main
               run: bun packages/insight-ts/scripts/measure-bundles.ts --package-root
-                  ../base/packages/insight-ts --output bundle-base.json
+                  ../base/packages/insight-ts --no-invariants --output bundle-base.json
               working-directory: head
             - name: Measure pull request
               run: bun packages/insight-ts/scripts/measure-bundles.ts --output
@@ -55,6 +60,7 @@ jobs:
               run: cat bundle-comment.md >> "$GITHUB_STEP_SUMMARY"
               working-directory: head
             - name: Save comment
+              if: github.event.pull_request.head.repo.full_name == github.repository
               uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
               with:
                   name: bundle-size-comment

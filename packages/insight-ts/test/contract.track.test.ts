@@ -1,44 +1,74 @@
-/* eslint-disable vitest/require-mock-type-parameters */
-
-import { describe, expect, it, vi } from 'vitest'
+import * as v from 'valibot'
+import { describe, expect, expectTypeOf, it, vi } from 'vitest'
 
 import {
     createInsight,
     defineProvider,
     type EventDestination,
+    type EventInputs,
     ProviderError,
+    type StandardSchemaV1,
 } from '../src/core/index.ts'
 
 describe('Track contract', () => {
-    it('rejects unknown events, missing or extra properties, and invalid values', async () => {
+    it('validates properties with a Standard Schema and rejects invalid events', async () => {
         const destination = vi.fn<EventDestination['track']>()
+        const events = {
+            search: v.strictObject({ count: v.number(), kind: v.picklist(['docs', 'api']) }),
+        }
         const insight = createInsight({
-            events: {
-                search: { properties: { count: 'number', kind: ['docs', 'api'] } },
-            },
+            events,
             providers: [defineProvider({ events: { track: destination }, id: 'events' })],
         })
+        expectTypeOf<EventInputs<typeof events>['search']>().toEqualTypeOf<{
+            count: number
+            kind: 'docs' | 'api'
+        }>()
+
         await expect(
             // @ts-expect-error runtime contract rejects invalid JavaScript callers
             insight.track('unknown'),
-        ).rejects.toMatchObject({ code: 'INVALID_QUERY' })
-        await expect(
-            // @ts-expect-error required properties are deliberately omitted
-            insight.track('search', { count: 1 }),
-        ).rejects.toMatchObject({
-            code: 'INVALID_QUERY',
+        ).rejects.toMatchObject({ code: 'INVALID_EVENT' })
+        await Promise.all(
+            [
+                { count: 1 },
+                { count: 1, extra: true, kind: 'docs' },
+                { count: Number.NaN, kind: 'docs' },
+                { count: 1, kind: 'other' },
+            ].map((properties) =>
+                expect(
+                    // @ts-expect-error invalid properties are deliberately supplied
+                    insight.track('search', properties),
+                ).rejects.toMatchObject({ code: 'INVALID_EVENT' }),
+            ),
+        )
+        expect(destination).not.toHaveBeenCalled()
+    })
+
+    it('rejects schemas whose output is not flat scalar properties', async () => {
+        const destination = vi.fn<EventDestination['track']>()
+        const nested: StandardSchemaV1<{ tags: string[] }, unknown> = {
+            '~standard': {
+                validate: (value) => ({ value }),
+                vendor: 'test',
+                version: 1,
+            },
+        }
+        const insight = createInsight({
+            events: { tagged: nested },
+            providers: [defineProvider({ events: { track: destination }, id: 'events' })],
         })
-        await expect(
-            // @ts-expect-error extra properties are deliberately supplied
-            insight.track('search', { count: 1, extra: true, kind: 'docs' }),
-        ).rejects.toMatchObject({ code: 'INVALID_QUERY' })
-        await expect(
-            insight.track('search', { count: Number.NaN, kind: 'docs' }),
-        ).rejects.toMatchObject({ code: 'INVALID_QUERY' })
-        await expect(
-            // @ts-expect-error enum value is deliberately invalid
-            insight.track('search', { count: 1, kind: 'other' }),
-        ).rejects.toMatchObject({ code: 'INVALID_QUERY' })
+
+        await expect(insight.track('tagged', { tags: ['a'] })).rejects.toMatchObject({
+            code: 'INVALID_EVENT',
+        })
+        expect(() =>
+            createInsight({
+                // @ts-expect-error event definitions must be a Standard Schema or true
+                events: { legacy: { properties: { count: 'number' } } },
+                providers: [defineProvider({ events: { track: destination }, id: 'events' })],
+            }),
+        ).toThrow(expect.objectContaining({ code: 'CONFIGURATION_INVALID' }))
         expect(destination).not.toHaveBeenCalled()
     })
 
@@ -47,7 +77,7 @@ describe('Track contract', () => {
         const second = vi.fn<EventDestination['track']>()
         const staging = vi.fn<EventDestination['track']>()
         const insight = createInsight({
-            events: { deploy: { properties: { version: 'string' } } },
+            events: { deploy: v.object({ version: v.string() }) },
             now: () => new Date('2026-08-01T00:00:00.000Z'),
             scopes: {
                 production: [
@@ -78,7 +108,7 @@ describe('Track contract', () => {
         const failed = vi.fn<EventDestination['track']>(async () => Promise.reject(failure))
         const delivered = vi.fn<EventDestination['track']>()
         const insight = createInsight({
-            events: { ping: {} },
+            events: { ping: true },
             providers: [
                 defineProvider({ events: { track: failed }, id: 'failed' }),
                 defineProvider({ events: { track: delivered }, id: 'delivered' }),
@@ -100,7 +130,7 @@ describe('Track contract', () => {
             .mockResolvedValueOnce()
         const delivered = vi.fn<EventDestination['track']>()
         const insight = createInsight({
-            events: { ping: {} },
+            events: { ping: true },
             providers: [
                 defineProvider({ events: { track: retried }, id: 'retried' }),
                 defineProvider({ events: { track: delivered }, id: 'delivered' }),
@@ -113,5 +143,13 @@ describe('Track contract', () => {
         expect(delivered).toHaveBeenCalledOnce()
         expect(retried.mock.calls[0]?.[0]).toBe(retried.mock.calls[1]?.[0])
         expect(retried.mock.calls[0]?.[0]).toBe(delivered.mock.calls[0]?.[0])
+    })
+
+    it('fails with CAPABILITY_UNAVAILABLE when the Scope has no event destination', async () => {
+        const insight = createInsight({ events: { ping: true }, providers: [] })
+
+        await expect(insight.track('ping')).rejects.toMatchObject({
+            code: 'CAPABILITY_UNAVAILABLE',
+        })
     })
 })

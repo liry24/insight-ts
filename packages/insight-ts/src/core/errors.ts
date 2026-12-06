@@ -1,11 +1,12 @@
 export type InsightErrorCode =
     | 'CAPABILITY_UNAVAILABLE'
+    | 'CONFIGURATION_INVALID'
     | 'CONFIGURATION_MISSING'
     | 'HISTORY_CORRUPT'
-    | 'HISTORY_STORAGE_MISSING'
+    | 'INVALID_EVENT'
     | 'INVALID_QUERY'
+    | 'PROVIDER_ERROR'
     | 'SOURCE_NOT_FOUND'
-    | 'UNSAFE_ROLLUP'
     | 'UNSUPPORTED_DIMENSION'
     | 'UNSUPPORTED_METRIC'
     | 'UNSUPPORTED_OPERATION'
@@ -20,27 +21,43 @@ export class InsightError extends Error {
     }
 }
 
-export class ProviderError extends Error {
-    readonly code: number | string | undefined
+export interface ProviderErrorOptions {
+    cause?: unknown
+    providerCode?: number | string
+    retryable?: boolean
+    status?: number
+}
+
+/** A failure reported by a Provider's native API. */
+export class ProviderError extends InsightError {
     readonly provider: string
-    readonly retryable: boolean | undefined
+    readonly providerCode: number | string | undefined
+    readonly retryable: boolean
     readonly status: number | undefined
 
-    constructor(
-        provider: string,
-        message: string,
-        options: {
-            cause?: unknown
-            code?: number | string
-            retryable?: boolean
-            status?: number
-        } = {},
-    ) {
-        super(message, options.cause === undefined ? undefined : { cause: options.cause })
+    constructor(provider: string, message: string, options: ProviderErrorOptions = {}) {
+        super(
+            'PROVIDER_ERROR',
+            message,
+            options.cause === undefined ? undefined : { cause: options.cause },
+        )
         this.name = 'ProviderError'
         this.provider = provider
-        this.code = options.code
-        this.retryable = options.retryable
+        this.providerCode = options.providerCode
+        this.retryable =
+            options.retryable ??
+            (options.status !== undefined && retryableStatuses.has(options.status))
         this.status = options.status
     }
 }
+
+export const retryableStatuses: ReadonlySet<number> = new Set([429, 500, 502, 503, 504])
+
+export const invalidConfiguration = (message: string): InsightError =>
+    new InsightError('CONFIGURATION_INVALID', message)
+
+export const invalidQuery = (message: string): InsightError =>
+    new InsightError('INVALID_QUERY', message)
+
+export const unsupported = (message: string): InsightError =>
+    new InsightError('UNSUPPORTED_OPERATION', message)

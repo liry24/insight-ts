@@ -1,6 +1,7 @@
 /* eslint-disable no-await-in-loop -- retries must wait for each response and delay sequentially */
 
-const retryableStatuses = new Set([429, 500, 502, 503, 504])
+import { retryableStatuses } from '../../core/errors.ts'
+
 const maxRetryDelay = 30_000
 
 type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
@@ -54,8 +55,12 @@ const retryDelay = (
         if (Number.isFinite(seconds) && seconds >= 0) return boundedDelay(seconds * 1000)
 
         const timestamp = Date.parse(retryAfter)
-        if (Number.isFinite(timestamp))
-            return boundedDelay(Math.max(0, timestamp - (options.now?.() ?? Date.now())))
+        if (Number.isFinite(timestamp)) {
+            // A Retry-After date is a real wait, so it is measured against the wall clock.
+            // oxlint-disable-next-line no-restricted-properties
+            const now = options.now?.() ?? Date.now()
+            return boundedDelay(Math.max(0, timestamp - now))
+        }
     }
     return boundedDelay(250 * 2 ** attempt * (0.5 + (options.random?.() ?? Math.random())))
 }

@@ -1,37 +1,49 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import { createInsight, ProviderError } from '../src/core/index.ts'
-import {
-    GoogleSearchConsoleApiError,
-    googleSearchConsole,
-} from '../src/providers/google-search-console/index.ts'
+import { googleSearchConsole } from '../src/providers/google-search-console/index.ts'
 
 const time = {
     from: '2026-08-01T07:00:00.000Z',
     grain: 'day' as const,
     to: '2026-08-02T07:00:00.000Z',
 }
+const now = () => new Date('2026-08-03T00:00:00.000Z')
 
 describe('Google Search Console adapter', () => {
     it('requires a host-owned access-token callback before network I/O', async () => {
         const fetcher = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>()
-        const provider = googleSearchConsole({
-            auth: {},
-            fetch: fetcher,
-            property: 'sc-domain:example.com',
-        })
-        const source = provider.adapters.searchAnalytics
-        const query = source.normalize({ metrics: ['clicks'], time })
-
-        await expect(
-            source.execute(query, {
-                adapter: 'google-search-console.searchAnalytics',
-                provider: provider.id,
-                scope: 'default',
+        expect(() =>
+            googleSearchConsole({
+                // @ts-expect-error JavaScript callers can omit the access-token callback
+                auth: {},
+                fetch: fetcher,
+                property: 'sc-domain:example.com',
             }),
-        ).rejects.toMatchObject({ code: 'CONFIGURATION_MISSING' })
+        ).toThrow(expect.objectContaining({ code: 'CONFIGURATION_MISSING' }))
+        const insight = createInsight({
+            now,
+            providers: [
+                googleSearchConsole({
+                    auth: { getAccessToken: () => '' },
+                    fetch: fetcher,
+                    property: 'sc-domain:example.com',
+                }),
+            ],
+        })
+
+        await expect(insight.metrics({ metrics: ['clicks'], time })).rejects.toMatchObject({
+            code: 'CONFIGURATION_MISSING',
+        })
         expect(fetcher).not.toHaveBeenCalled()
-        expect(new GoogleSearchConsoleApiError('Unavailable', 503)).toBeInstanceOf(ProviderError)
+        expect(
+            new ProviderError('google-search-console', 'Unavailable', { status: 503 }),
+        ).toMatchObject({
+            code: 'PROVIDER_ERROR',
+            provider: 'google-search-console',
+            retryable: true,
+            status: 503,
+        })
     })
 
     it('translates typed filters and preserves Source-specific metadata', async () => {
@@ -99,7 +111,7 @@ describe('Google Search Console adapter', () => {
                     })
                 }
                 expect(body).toMatchObject({
-                    dimensions: ['date', 'query'],
+                    dimensions: ['date', 'query', 'country'],
                 })
                 return Response.json({
                     metadata: { first_incomplete_date: '2026-08-01' },
@@ -108,7 +120,7 @@ describe('Google Search Console adapter', () => {
                             clicks: 4,
                             ctr: 0.5,
                             impressions: 8,
-                            keys: ['2026-08-01', 'insight ts'],
+                            keys: ['2026-08-01', 'insight ts', 'jpn'],
                             position: 3,
                         },
                     ],
@@ -121,13 +133,13 @@ describe('Google Search Console adapter', () => {
             fetch: fetcher,
             property: 'sc-domain:example.com',
         })
-        const insight = createInsight({ providers: [provider] })
+        const insight = createInsight({ now, providers: [provider] })
         const result = await insight.metrics({
-            dimensions: ['query'],
+            dimensions: ['query', 'country'],
             metrics: ['clicks', 'impressions', 'ctr', 'averagePosition'],
             time,
             where: {
-                country: 'jpn',
+                country: 'JP',
                 device: 'MOBILE',
                 page: { contains: '/docs', eq: '/docs/start', ne: '/private' },
                 searchAppearance: 'AMP_BLUE_LINK',
@@ -143,7 +155,7 @@ describe('Google Search Console adapter', () => {
             impressions: 100,
         })
         expect(result.rows?.[0]).toMatchObject({
-            dimensions: { query: 'insight ts' },
+            dimensions: { country: 'JP', query: 'insight ts' },
             values: { averagePosition: 3, clicks: 4, ctr: 0.5, impressions: 8 },
         })
         expect(result.meta).toMatchObject({
@@ -151,6 +163,53 @@ describe('Google Search Console adapter', () => {
             quality: { partial: true },
             temporal: { sourceTimezone: 'America/Los_Angeles' },
         })
+    })
+
+    it('uses alpha-2 countries and reports countries without one as null', async () => {
+        const fetcher = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
+            async () =>
+                Response.json({
+                    rows: [
+                        {
+                            clicks: 1,
+                            ctr: 1,
+                            impressions: 1,
+                            keys: ['2026-08-01', 'zzz'],
+                            position: 1,
+                        },
+                    ],
+                }),
+        )
+        const getAccessToken = vi.fn<() => string>(() => 'token')
+        const insight = createInsight({
+            now,
+            providers: [
+                googleSearchConsole({
+                    auth: { getAccessToken },
+                    fetch: fetcher,
+                    property: 'sc-domain:example.com',
+                }),
+            ],
+        })
+
+        await expect(
+            insight.metrics({ metrics: ['clicks'], time, where: { country: 'jpn' } }),
+        ).rejects.toMatchObject({ code: 'INVALID_QUERY' })
+        expect(getAccessToken).not.toHaveBeenCalled()
+        expect(fetcher).not.toHaveBeenCalled()
+        const result = await insight.metrics({
+            dimensions: ['country'],
+            metrics: ['clicks'],
+            projection: 'rows',
+            time,
+        })
+        expect(result.rows).toEqual([
+            {
+                dimensions: { country: null },
+                time: '2026-08-01T07:00:00.000Z',
+                values: { clicks: 1 },
+            },
+        ])
     })
 
     it('forwards AbortSignal and restricts operators by field', async () => {
@@ -164,15 +223,20 @@ describe('Google Search Console adapter', () => {
                 })
             },
         )
-        const source = googleSearchConsole({
+        const provider = googleSearchConsole({
             auth: { getAccessToken: async () => 'token' },
             fetch: fetcher,
             property: 'sc-domain:example.com',
-        }).adapters.searchAnalytics
-        const query = source.normalize({ metrics: ['clicks'], projection: 'aggregate', time })
+        })
+        const source = provider.adapters.searchAnalytics
+        const query = source.contract.normalize(
+            { metrics: ['clicks'], projection: 'aggregate', time },
+            [source],
+        )
         const result = await source.execute(query, {
             adapter: 'google-search-console.searchAnalytics',
             provider: 'google-search-console',
+            now,
             scope: 'default',
             signal: controller.signal,
         })
@@ -181,14 +245,15 @@ describe('Google Search Console adapter', () => {
         expect(result.quality?.warnings).not.toContainEqual(
             expect.objectContaining({ code: 'google-search-console-top-rows' }),
         )
-        expect(() =>
-            source.normalize({
+        const client = createInsight({ now, providers: [provider] })
+        await expect(
+            client.metrics({
                 metrics: ['clicks'],
                 time,
                 // @ts-expect-error country only exposes equality
                 where: { country: { contains: 'jpn' } },
             }),
-        ).toThrow('does not support operator "contains"')
+        ).rejects.toThrow('does not support operator "contains"')
         expect(fetcher).toHaveBeenCalledOnce()
     })
 
@@ -234,15 +299,19 @@ describe('Google Search Console adapter', () => {
             property: 'sc-domain:example.com',
         }).adapters.searchAnalytics
         const result = await source.execute(
-            source.normalize({
-                dimensions: ['query'],
-                metrics: ['clicks'],
-                projection: 'rows',
-                time,
-            }),
+            source.contract.normalize(
+                {
+                    dimensions: ['query'],
+                    metrics: ['clicks'],
+                    projection: 'rows',
+                    time,
+                },
+                [source],
+            ),
             {
                 adapter: 'google-search-console.searchAnalytics',
                 provider: 'google-search-console',
+                now,
                 scope: 'default',
             },
         )
@@ -256,16 +325,20 @@ describe('Google Search Console adapter', () => {
 
         fetcher.mockClear()
         const limited = await source.execute(
-            source.normalize({
-                dimensions: ['query'],
-                limit: 1,
-                metrics: ['clicks'],
-                projection: 'rows',
-                time,
-            }),
+            source.contract.normalize(
+                {
+                    dimensions: ['query'],
+                    limit: 1,
+                    metrics: ['clicks'],
+                    projection: 'rows',
+                    time,
+                },
+                [source],
+            ),
             {
                 adapter: 'google-search-console.searchAnalytics',
                 provider: 'google-search-console',
+                now,
                 scope: 'default',
             },
         )

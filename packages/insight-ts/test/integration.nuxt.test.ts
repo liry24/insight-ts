@@ -1,349 +1,186 @@
-import { createStorage } from 'unstorage'
-import memoryDriver from 'unstorage/drivers/memory'
-import { describe, expect, it, vi } from 'vitest'
+/* eslint-disable no-await-in-loop -- Nuxt fixtures share compiler caches and build sequentially */
 
-import {
-    createInsight as createCoreInsight,
-    defineProvider,
-    type EventDestination,
-} from '../src/core/index.ts'
-import { createBrowserInsight } from '../src/integrations/browser/index.ts'
-import {
-    createNitroEventRelay,
-    createNitroHistoryRepository,
-    configureNitroHistory,
-} from '../src/integrations/nitro/index.ts'
-import {
-    createBrowserRelayTemplate,
-    createServerRuntimeTemplate,
-    createServerRuntimeTypeTemplate,
-} from '../src/integrations/nuxt/module.ts'
+import { spawn } from 'node:child_process'
+import { access, readFile, readdir, rm } from 'node:fs/promises'
+import { createServer } from 'node:net'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-describe('Nitro and Nuxt integration', () => {
-    it('only wires History into the generated server runtime when configured', () => {
-        expect(
-            createServerRuntimeTemplate({ cloudflareWebAnalytics: false, history: false }),
-        ).not.toContain('insight-ts/history')
-        const source = createServerRuntimeTemplate({
-            cloudflareWebAnalytics: false,
-            history: { capabilities: ['metrics'] },
+import { buildNuxt, loadNuxt } from 'nuxt/kit'
+import { describe, expect, it } from 'vitest'
+
+const fixtures = fileURLToPath(new URL('./fixtures/', import.meta.url))
+const relay = '/api/_insight/events'
+
+describe('Nuxt module production builds', () => {
+    it('relays browser events and resolves the config factory at runtime', async () => {
+        await serve('nuxt-minimal', { NUXT_FIXTURE_REQUESTS: '42' }, async (request, output) => {
+            const accepted = await request(
+                relay,
+                events({ name: 'signup', properties: { plan: 'pro' } }),
+            )
+            const rejected = await request(
+                relay,
+                events({ name: 'signup', properties: { plan: 'team' } }),
+            )
+
+            expect(accepted.status).toBe(204)
+            expect(rejected.status).toBe(400)
+            await expect((await request('/api/state')).json()).resolves.toMatchObject({
+                delivered: [{ name: 'signup', origin: 'client', properties: { plan: 'pro' } }],
+                requests: 42,
+            })
+            const client = await readText(join(output, 'public'))
+            expect(client).toContain(relay)
+            expect(client).not.toContain('server-only-fixture')
+            expect(await readText(join(output, 'server'))).not.toContain('history:v5')
         })
-        expect(source).toContain("createNitroHistoryRepository(useStorage('insight'))")
-        expect(source).toContain('capabilities: ["metrics"]')
-        expect(source).not.toContain('h3')
-    })
+    }, 300_000)
 
-    it('generates the default browser route with explicit Scope selection', () => {
-        const defaultRelay = createBrowserRelayTemplate({})
-        expect(defaultRelay).toContain('fromWebHandler(createNitroEventRelay({')
-        expect(defaultRelay).toContain('const client = useInsight()')
+    it('captures History with the sync Task and answers from Nitro storage', async () => {
+        await serve('nuxt-history', {}, async (request, output) => {
+            const range = { from: '2026-08-01T00:00:00Z', to: '2026-08-04T00:00:00Z' }
 
-        const scopedRelay = createBrowserRelayTemplate({ scope: 'production' })
-        expect(scopedRelay).toContain('useInsight().scope("production")')
-    })
-
-    it('relays a browser batch through bounded validation and server Track', async () => {
-        const delivered = vi.fn<EventDestination['track']>()
-        const events = { signup: { properties: { plan: 'string' } } } as const
-        const insight = createCoreInsight({
-            events,
-            providers: [defineProvider({ events: { track: delivered }, id: 'events' })],
+            await expect((await request('/api/sync', { range })).json()).resolves.toEqual({
+                fetched: 1,
+                skipped: 0,
+            })
+            await expect((await request('/api/sync', { range })).json()).resolves.toEqual({
+                fetched: 0,
+                skipped: 1,
+            })
+            await expect((await request('/api/traffic')).json()).resolves.toEqual({
+                quality: { source: 'history' },
+                requests: 6,
+            })
+            expect((await request(relay, events({ name: 'deploy' }))).status).toBe(204)
+            await expect((await request('/api/state')).json()).resolves.toMatchObject({
+                delivered: [{ name: 'deploy', origin: 'client', properties: {} }],
+                // One whole-month capture; the query is answered without Provider I/O.
+                executions: ['2026-08-01T00:00:00.000Z'],
+            })
+            const server = await readText(join(output, 'server'))
+            expect(server).toContain('history:v5')
+            expect(server).toContain('0 3 * * *')
         })
-        const relay = createNitroEventRelay({
-            events,
-            track(name, properties) {
-                if (name !== 'signup' || typeof properties.plan !== 'string') {
-                    throw new TypeError('Invalid test event')
-                }
-                return insight.track(name, { plan: properties.plan })
-            },
-        })
-        const send = vi.fn<typeof fetch>()
-        send.mockImplementation((input, init) => {
-            const path = input instanceof Request ? input.url : input.toString()
-            return relay(new Request(new URL(path, 'https://app.example'), init))
-        })
-        const browser = createBrowserInsight<{ signup: { plan: string } }>({
-            fetch: send,
-            flushIntervalMs: 10_000,
-        })
+    }, 300_000)
 
-        browser.track('signup', { plan: 'pro' })
-        await browser.flush()
-
-        expect(delivered).toHaveBeenCalledWith(
-            expect.objectContaining({
-                id: expect.any(String),
-                name: 'signup',
-                origin: 'server',
-                properties: { plan: 'pro' },
-                timestamp: expect.any(String),
-            }),
-        )
-
-        const invalid = await relay(
-            new Request('https://app.example/api/_insight/events', {
-                body: JSON.stringify({
-                    events: [
-                        { name: 'signup', properties: { plan: 'free' } },
-                        { id: 'client-id', name: 'signup', properties: { plan: 'pro' } },
-                    ],
-                }),
-                headers: { 'content-type': 'application/json' },
-                method: 'POST',
-            }),
-        )
-        expect(invalid.status).toBe(400)
-        expect(delivered).toHaveBeenCalledOnce()
-
-        const oversized = await relay(
-            new Request('https://app.example/api/_insight/events', {
-                body: JSON.stringify({
-                    events: [{ name: 'signup', properties: { plan: 'x'.repeat(64 * 1024) } }],
-                }),
-                headers: { 'content-type': 'application/json' },
-                method: 'POST',
-            }),
-        )
-        expect(oversized.status).toBe(413)
-        expect(delivered).toHaveBeenCalledOnce()
-    })
-
-    it('configures Cloudflare from Nuxt runtime config with a typed Source', () => {
-        const source = createServerRuntimeTemplate({
-            cloudflareWebAnalytics: true,
-            history: false,
-        })
-        expect(source).toContain('runtimeConfig.cloudflare')
-        expect(source).not.toContain('runtimeConfig.insight')
-        expect(source).toContain('cloudflare({')
-        expect(source).toContain('requires a single-Scope server config')
-        expect(source).not.toContain('CLOUDFLARE_API_TOKEN')
-
-        const types = createServerRuntimeTypeTemplate({
-            cloudflareWebAnalytics: true,
-            history: false,
-        })
-        expect(types).toContain('ReturnType<typeof cloudflare<')
-        expect(types).toContain('ServerConfig extends { readonly providers: infer Providers')
-        expect(types).toContain('InsightClient<RuntimeConfig>')
-        expect(types).not.toContain("ServerConfig['providers']")
-        expect(types).not.toContain('any')
-    })
-
-    it('returns the generated singleton before repeating runtime setup', async () => {
-        const createInsight = vi.fn<(options: unknown) => unknown>((options) => options)
-        const cloudflare = vi.fn<(options: unknown) => unknown>((options) => ({
-            id: 'cloudflare',
-            options,
-        }))
-        const useRuntimeConfig = vi.fn<() => object>(() => ({
-            cloudflare: { accountId: 'account', apiToken: 'token', siteTag: 'site' },
-        }))
-        const useInsight = await evaluateRuntime(
-            createServerRuntimeTemplate({ cloudflareWebAnalytics: true, history: false }),
-            { cloudflare, config: { providers: [] }, createInsight, useRuntimeConfig },
-        )
-
-        const first = useInsight()
-        expect(useInsight()).toBe(first)
-        expect(useRuntimeConfig).toHaveBeenCalledOnce()
-        expect(cloudflare).toHaveBeenCalledOnce()
-        expect(createInsight).toHaveBeenCalledOnce()
-
-        await expect(
-            evaluateRuntime(
-                createServerRuntimeTemplate({ cloudflareWebAnalytics: true, history: false }),
-                {
-                    cloudflare,
-                    config: { scopes: { production: [] } },
-                    createInsight,
-                    useRuntimeConfig,
-                },
-            ),
-        ).rejects.toThrow('requires a single-Scope server config')
-        expect(createInsight).toHaveBeenCalledOnce()
-
-        const scopedCreateInsight = vi.fn<(options: unknown) => unknown>((options) => options)
-        const scoped = await evaluateRuntime(
-            createServerRuntimeTemplate({ cloudflareWebAnalytics: false, history: false }),
-            {
-                config: { scopes: { production: [] } },
-                createInsight: scopedCreateInsight,
-            },
-        )
-        expect(scoped()).toBe(scoped())
-        expect(scopedCreateInsight).toHaveBeenCalledOnce()
-    })
-
-    it('requires the well-known storage mount and keeps Tasks opt-in', () => {
-        const config: Record<string, unknown> = { storage: { insight: { driver: 'memory' } } }
-        configureNitroHistory(config)
-        expect(config.tasks).toBeUndefined()
-        expect(config.experimental).toBeUndefined()
-
-        expect(() => configureNitroHistory({ storage: {} })).toThrow(
-            'nitro.storage.insight or nitro.devStorage.insight',
-        )
-        expect(() => configureNitroHistory(config, { syncHandler: 'sync' })).toThrow(
-            'Nitro Tasks must be explicitly enabled',
-        )
-
-        const withTasks: Record<string, unknown> = {
-            experimental: { tasks: true },
-            devStorage: { insight: { driver: 'fs' } },
-        }
-        configureNitroHistory(withTasks, { syncHandler: 'sync' })
-        expect(withTasks.tasks).toMatchObject({
-            'insight:history:sync': { handler: 'sync' },
-        })
-        expect(withTasks.experimental).toEqual({ tasks: true })
-    })
-
-    it('stores idempotent private History segments in Nitro Storage', async () => {
-        const storage = createStorage({ driver: memoryDriver() })
-        const repository = createNitroHistoryRepository(storage)
-        const segment = {
-            adapter: 'app.metrics',
-            capability: 'metrics',
-            id: 'app.usage:one',
-            observedAt: '2026-08-28T00:00:00.000Z',
-            range: { from: '2026-08-01T00:00:00.000Z', to: '2026-09-01T00:00:00.000Z' },
-            data: {
-                aggregate: { requests: 0 },
-                rows: [],
-            },
-            schemaVersion: 3 as const,
-            scope: 'default',
-            sortKey: 'metrics',
-        }
-        const target = {
-            adapter: segment.adapter,
-            capability: segment.capability,
-            scope: segment.scope,
-        }
-        const newer = { ...segment, id: 'app.usage:two', sortKey: 'newer' }
-        await repository.replace({ ...target, range: segment.range }, [segment, newer])
-        await repository.replace({ ...target, range: segment.range }, [segment, newer])
-
-        expect(await repository.coverage({ ...target, range: segment.range })).toEqual([
-            {
-                id: `default:app.metrics:${segment.range.from}:${segment.range.to}`,
-                range: segment.range,
-            },
-        ])
-        const getItem = vi.spyOn(storage, 'getItem')
-        const first = await repository.read({ ...target, limit: 1, range: segment.range })
-        expect(first).toEqual({ next: expect.any(String), segments: [newer] })
-        await expect(
-            repository.read({
-                ...target,
-                cursor: first.next!,
-                limit: 1,
-                range: segment.range,
-            }),
-        ).resolves.toEqual({ segments: [segment] })
-        expect(getItem).toHaveBeenCalledTimes(4)
-    })
-
-    it('only scans Nitro History partitions that overlap the requested range', async () => {
-        const storage = createStorage({ driver: memoryDriver() })
-        const repository = createNitroHistoryRepository(storage)
-        const target = { adapter: 'app.logs', capability: 'logs', scope: 'default' }
-        const ranges = Array.from({ length: 6 }, (_, index) => ({
-            from: `2026-0${index + 1}-01T00:00:00.000Z`,
-            to: `2026-0${index + 2}-01T00:00:00.000Z`,
-        }))
-        for (const [index, range] of ranges.entries()) {
-            // Test setup intentionally persists separate physical partitions.
-            // oxlint-disable-next-line no-await-in-loop
-            await repository.replace({ ...target, range }, [
-                {
-                    ...target,
-                    data: { id: `log-${index}` },
-                    id: `segment-${index}`,
-                    observedAt: range.to,
-                    range,
-                    schemaVersion: 3,
-                    sortKey: range.from,
-                },
-            ])
-        }
-        const selected = ranges[2]!
-        const getKeys = vi.spyOn(storage, 'getKeys')
-
-        await expect(repository.coverage({ ...target, range: selected })).resolves.toHaveLength(1)
-        expect(getKeys).not.toHaveBeenCalled()
-        const selectedPage = await repository.read({ ...target, limit: 10, range: selected })
-        expect(selectedPage).toMatchObject({ segments: [{ id: 'segment-2' }] })
-        expect(getKeys).toHaveBeenCalledOnce()
-        expect(getKeys.mock.calls[0]?.[0]).toContain(encodeURIComponent(selected.from))
-        expect(getKeys.mock.calls[0]?.[0]).not.toContain(encodeURIComponent(ranges[0]!.from))
-
-        getKeys.mockClear()
-        await repository.replace({ ...target, range: selected }, selectedPage.segments)
-        expect(getKeys).toHaveBeenCalledOnce()
-        expect(getKeys.mock.calls[0]?.[0]).toContain(encodeURIComponent(selected.from))
-
-        getKeys.mockClear()
-        await repository.delete({ ...target, range: selected })
-        expect(getKeys).toHaveBeenCalledOnce()
-        await expect(repository.coverage({ ...target, range: ranges[3]! })).resolves.toHaveLength(1)
-
-        const compactRange = { from: ranges[3]!.from, to: ranges[5]!.to }
-        const retained = await repository.read({ ...target, limit: 10, range: compactRange })
-        await repository.replace({ ...target, range: compactRange }, retained.segments)
-        await expect(
-            repository.read({ ...target, limit: 10, range: ranges[3]! }),
-        ).resolves.toMatchObject({ segments: [{ id: 'segment-3' }] })
-
-        await repository.replace({ ...target, range: ranges[3]! }, [
-            {
-                ...retained.segments.find(({ id }) => id === 'segment-3')!,
-                id: 'replacement-3',
-            },
-        ])
-        await expect(
-            repository.read({ ...target, limit: 10, range: ranges[4]! }),
-        ).resolves.toMatchObject({ segments: [{ id: 'segment-4' }] })
-        await repository.delete({ ...target, range: ranges[4]! })
-        await expect(
-            repository.read({ ...target, limit: 10, range: ranges[5]! }),
-        ).resolves.toMatchObject({ segments: [{ id: 'segment-5' }] })
-
-        const partitionIndexKey = (await storage.getKeys()).find((key) =>
-            key.endsWith(':partitions'),
-        )
-        expect(partitionIndexKey).toBeDefined()
-        await storage.setItem(partitionIndexKey!, { schemaVersion: 2 })
-        await expect(repository.coverage({ ...target, range: ranges[3]! })).rejects.toThrow(
-            'invalid partition index',
-        )
-    })
+    it.each([
+        ['nuxt-config-missing', 'insight-ts/nuxt requires server/insight.config.ts'],
+        ['nuxt-history-missing', 'Insight History requires an "insight" storage mount'],
+    ])(
+        'fails %s setup with CONFIGURATION_MISSING',
+        async (fixture, message) => {
+            const directory = join(fixtures, fixture)
+            try {
+                await expect(build(directory)).rejects.toMatchObject({
+                    code: 'CONFIGURATION_MISSING',
+                    message: expect.stringContaining(message),
+                })
+            } finally {
+                await cleanup(directory)
+            }
+        },
+        120_000,
+    )
 })
 
-const evaluateRuntime = (
-    source: string,
-    bindings: {
-        cloudflare?: (options: unknown) => unknown
-        config: object
-        createInsight: (options: unknown) => unknown
-        useRuntimeConfig?: () => unknown
-    },
-): Promise<() => unknown> => {
-    const body = source
-        .split('\n')
-        .filter((line) => !line.startsWith('import '))
-        .join('\n')
-    const bindingName = '__insightRuntimeTest'
-    Reflect.set(globalThis, bindingName, bindings)
-    const runnable = `const { createInsight, config, cloudflare, useRuntimeConfig } = globalThis.${bindingName}\n${body}`
-    return import(`data:text/javascript,${encodeURIComponent(runnable)}#${crypto.randomUUID()}`)
-        .then((module: unknown) => {
-            if (typeof module !== 'object' || module === null) throw new TypeError('Invalid module')
-            const useInsight = Reflect.get(module, 'useInsight')
-            if (typeof useInsight !== 'function') throw new TypeError('Missing useInsight')
-            return () => Reflect.apply(useInsight, undefined, [])
+type Request = (path: string, body?: unknown) => Promise<Response>
+
+const events = (...batch: unknown[]) => ({ events: batch })
+
+async function serve(
+    fixture: string,
+    env: Record<string, string>,
+    run: (request: Request, output: string) => Promise<void>,
+): Promise<void> {
+    const directory = join(fixtures, fixture)
+    const output = join(directory, '.output')
+    try {
+        await build(directory)
+        const port = await freePort()
+        const server = spawn(process.execPath, [join(output, 'server', 'index.mjs')], {
+            env: { ...process.env, ...env, NITRO_HOST: '127.0.0.1', NITRO_PORT: String(port) },
+            stdio: 'ignore',
         })
-        .finally(() => Reflect.deleteProperty(globalThis, bindingName))
+        try {
+            const request: Request = (path, body) =>
+                fetch(
+                    `http://127.0.0.1:${port}${path}`,
+                    body === undefined
+                        ? {}
+                        : {
+                              body: JSON.stringify(body),
+                              headers: { 'content-type': 'application/json' },
+                              method: 'POST',
+                          },
+                )
+            await ready(request)
+            await run(request, output)
+        } finally {
+            server.kill()
+        }
+    } finally {
+        await cleanup(directory)
+    }
+}
+
+async function build(directory: string): Promise<void> {
+    await cleanup(directory)
+    const nuxt = await loadNuxt({ cwd: directory, ready: true })
+    try {
+        await buildNuxt(nuxt)
+    } finally {
+        await nuxt.close()
+    }
+}
+
+async function ready(request: Request): Promise<void> {
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+        try {
+            await request('/')
+            return
+        } catch {
+            await new Promise((resolve) => setTimeout(resolve, 100))
+        }
+    }
+    throw new Error('The fixture server did not start')
+}
+
+function freePort(): Promise<number> {
+    return new Promise((resolve, reject) => {
+        const server = createServer()
+        server.once('error', reject)
+        server.listen(0, '127.0.0.1', () => {
+            const address = server.address()
+            server.close(() =>
+                typeof address === 'object' && address
+                    ? resolve(address.port)
+                    : reject(new Error('No port')),
+            )
+        })
+    })
+}
+
+async function cleanup(directory: string): Promise<void> {
+    await Promise.all(
+        ['.nuxt', '.output', 'node_modules'].map((name) =>
+            rm(join(directory, name), { force: true, recursive: true }),
+        ),
+    )
+}
+
+async function readText(directory: string): Promise<string> {
+    try {
+        await access(directory)
+    } catch {
+        return ''
+    }
+    const chunks: string[] = []
+    for (const entry of await readdir(directory, { recursive: true, withFileTypes: true })) {
+        if (entry.isFile() && /\.(?:js|mjs)$/.test(entry.name)) {
+            chunks.push(await readFile(join(entry.parentPath, entry.name), 'utf8'))
+        }
+    }
+    return chunks.join('\n')
 }

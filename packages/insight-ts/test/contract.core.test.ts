@@ -1,5 +1,6 @@
-/* eslint-disable typescript/unbound-method, unicorn/consistent-function-scoping, vitest/require-mock-type-parameters */
+/* oxlint-disable typescript/unbound-method, unicorn/consistent-function-scoping, vitest/require-mock-type-parameters */
 
+import * as v from 'valibot'
 import { describe, expect, expectTypeOf, it, vi } from 'vitest'
 
 import {
@@ -45,13 +46,10 @@ const usageAdapter: CapabilityAdapterDefinition<
     'usage',
     CapabilitySchema<{ account: string }, { spent: number }>,
     { account: string },
-    { account: string },
     { spent: number }
 > = {
     contract: usageContract,
     execute: ({ account }) => ({ data: { spent: account.length } }),
-    key: ({ account }) => account,
-    normalize: (query) => query,
 }
 
 describe('canonical query planning', () => {
@@ -324,7 +322,7 @@ describe('canonical query planning', () => {
 
         expectTypeOf(result.spent).toEqualTypeOf<number>()
         expect(result.spent).toBe(4)
-        for (const name of ['history', 'next', 'scope', 'then', 'track']) {
+        for (const name of ['history', 'scope', 'then', 'track']) {
             expect(() =>
                 createInsight({
                     providers: [
@@ -339,7 +337,7 @@ describe('canonical query planning', () => {
                         }),
                     ],
                 }),
-            ).toThrow('reserved')
+            ).toThrow('is not allowed')
         }
     })
 
@@ -366,20 +364,21 @@ describe('canonical query planning', () => {
         })
     })
 
-    it('overlaps direct and History-managed plans after one ownership pass', async () => {
+    it('lets History wrap adapters once and overlaps direct and History-served plans', async () => {
         let historyStarted = false
+        let historySignal: AbortSignal | undefined
         let overlapped = false
-        const controller = new AbortController()
-        const handles = vi.fn((source: { id: string }) => source.id.endsWith('.managed'))
-        const history: HistoryExtension = {
-            attach: () => ({
-                handles,
-                async query(_source, _query, live, execution) {
-                    expect(execution?.signal).toBe(controller.signal)
-                    historyStarted = true
-                    return live()
-                },
-            }),
+        const wrap = vi.fn<ReturnType<HistoryExtension['attach']>['wrap']>((adapter) =>
+            adapter.id.endsWith('.managed')
+                ? async (query, context) => {
+                      historySignal = context.signal
+                      historyStarted = true
+                      return adapter.definition.execute(query, context)
+                  }
+                : undefined,
+        )
+        const history: HistoryExtension<{ ready: true }> = {
+            attach: () => ({ controller: { ready: true }, wrap }),
         }
         const insight = createInsight({
             history,
@@ -403,15 +402,20 @@ describe('canonical query planning', () => {
                 }),
             ],
         })
+        expect(wrap).toHaveBeenCalledTimes(2)
 
+        const controller = new AbortController()
         const result = await insight.metrics(
             { metrics: ['direct', 'managed'], time },
             { signal: controller.signal },
         )
 
         expect(overlapped).toBe(true)
-        expect(handles).toHaveBeenCalledTimes(2)
+        expect(historySignal).toBeInstanceOf(AbortSignal)
+        expect(wrap).toHaveBeenCalledTimes(2)
         expect(result.aggregate).toEqual({ direct: 1, managed: 2 })
+        expectTypeOf(insight.history).toEqualTypeOf<{ ready: true }>()
+        expect(insight.history).toEqual({ ready: true })
     })
 
     it('selects logical Scopes without changing the query DSL', async () => {
@@ -436,18 +440,16 @@ describe('canonical query planning', () => {
 
         expect(production.aggregate.requests).toBe(10)
         expect(staging.aggregate.requests).toBe(1)
-        const invalidScope = () => {
-            // @ts-expect-error Scope names are inferred from configuration
-            insight.scope('provider')
-        }
-        void invalidScope
+        // @ts-expect-error Scope names are inferred from configuration
+        expect(() => insight.scope('provider')).toThrow('Unknown Scope: provider')
     })
 
-    it('rejects duplicate Metric ownership and supplies a native abort signal', async () => {
+    it('rejects duplicate Metric ownership and forwards AbortSignal only when supplied', async () => {
+        const signals: (AbortSignal | undefined)[] = []
         const adapter = (metric: 'requests') =>
             defineMetricAdapter({
                 execute: (_query, context) => {
-                    expect(context.signal?.aborted).toBe(false)
+                    signals.push(context.signal)
                     return { values: { [metric]: 1 } }
                 },
                 metrics: { [metric]: {} },
@@ -465,76 +467,11 @@ describe('canonical query planning', () => {
         const insight = createInsight({
             providers: [defineProvider({ adapters: { first: adapter('requests') }, id: 'first' })],
         })
+        await insight.metrics({ metrics: ['requests'], time })
         await insight.metrics({ metrics: ['requests'], time }, { signal: controller.signal })
-    })
-})
-
-describe('Metric adapter boundary', () => {
-    const adapter = defineMetricAdapter({
-        dimensions: {
-            country: { operators: ['eq', 'in'], type: 'string' },
-            latency: { operators: ['gt'], type: 'number' },
-        },
-        execute: () => ({ values: { requests: 1 } }),
-        metrics: { requests: {} },
-    })
-
-    it('normalizes equivalent filters to one exact key', () => {
-        const shorthand = adapter.normalize({
-            metrics: ['requests'],
-            time,
-            where: { country: 'JP' },
-        })
-        const explicit = adapter.normalize({
-            metrics: ['requests'],
-            time,
-            where: { country: { eq: 'JP' } },
-        })
-        expect(adapter.key(shorthand)).toBe(adapter.key(explicit))
-    })
-
-    it('materializes rows once and derives filter value types', async () => {
-        const dimensions = { country: 'JP' }
-        const rowAdapter = defineMetricAdapter({
-            dimensions: { country: 'string' },
-            execute: () => ({
-                points: [
-                    {
-                        dimensions,
-                        time: '2026-08-01T10:00:00Z',
-                        values: { errors: 1, requests: 7 },
-                    },
-                ],
-                values: { errors: 1, requests: 7 },
-            }),
-            metrics: { errors: {}, requests: {} },
-        })
-        const result = await rowAdapter.execute(
-            rowAdapter.normalize({
-                dimensions: ['country'],
-                metrics: ['requests', 'errors'],
-                time,
-            }),
-            { adapter: 'demo.metrics', provider: 'demo', scope: 'default' },
-        )
-
-        expect(result.data.rows?.[0]?.time).toBe('2026-08-01T10:00:00.000Z')
-        expect(result.data.rows?.[0]?.dimensions).toBe(dimensions)
-        const invalidQueries = () => {
-            adapter.normalize({
-                metrics: ['requests'],
-                time,
-                // @ts-expect-error country does not support numeric comparisons
-                where: { country: { gt: 10 } },
-            })
-            adapter.normalize({
-                metrics: ['requests'],
-                time,
-                // @ts-expect-error latency comparisons require numbers
-                where: { latency: { gt: 'slow' } },
-            })
-        }
-        void invalidQueries
+        expect(signals[0]).toBeUndefined()
+        expect(signals[1]).toBeInstanceOf(AbortSignal)
+        expect(signals[1]?.aborted).toBe(false)
     })
 })
 
@@ -562,7 +499,7 @@ describe('events and instrumentation', () => {
             },
         }
         const options = {
-            events: { search: { properties: { resultCount: 'number' } } },
+            events: { search: v.object({ resultCount: v.number() }) },
             instrumentation,
             providers: [
                 defineProvider({
@@ -578,10 +515,10 @@ describe('events and instrumentation', () => {
             ],
         } as const
         type SearchProperties = EventProperties<typeof options, 'search'>
-        expectTypeOf<SearchProperties>().toEqualTypeOf<{ readonly resultCount: number }>()
+        expectTypeOf<SearchProperties>().toEqualTypeOf<{ resultCount: number }>()
         const insight = createInsight(options)
 
-        await insight.metrics({ metrics: ['requests'], time: { ...time, to: '2026-08-02' } })
+        await insight.metrics({ metrics: ['requests'], time })
         await insight.track('search', { resultCount: 4 })
 
         expect(track).toHaveBeenCalledWith(
@@ -590,17 +527,18 @@ describe('events and instrumentation', () => {
                 name: 'search',
             }),
         )
-        expect(JSON.stringify(calls)).not.toContain('2026-08-02')
+        expect(JSON.stringify(calls)).not.toContain('2026-08-0')
     })
 
     it('compiles event validation and Scope routing once', async () => {
         let schemaReads = 0
         let routeReads = 0
         const track = vi.fn<EventDestination['track']>()
-        const properties: { readonly kind: readonly ['open', 'close'] } = {
-            get kind() {
+        const schema = v.object({ kind: v.picklist(['open', 'close']) })
+        const counted = {
+            get '~standard'() {
                 schemaReads += 1
-                return ['open', 'close'] as const
+                return schema['~standard']
             },
         }
         const provider = defineProvider({
@@ -611,7 +549,7 @@ describe('events and instrumentation', () => {
             id: 'events',
         })
         const insight = createInsight({
-            events: { interaction: { properties } },
+            events: { interaction: counted },
             providers: [provider],
         })
 

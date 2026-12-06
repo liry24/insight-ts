@@ -1,3 +1,6 @@
+import { InsightError, invalidConfiguration } from '../../core/errors.ts'
+
+/** Event names mapped to their properties. `EventInputs<typeof events>` derives it from a config. */
 export type InsightEventMap = Record<string, Record<string, unknown>>
 
 export interface BrowserInsightErrorContext {
@@ -8,7 +11,7 @@ export interface BrowserInsightErrorContext {
 
 export interface BrowserInsightOptions {
     endpoint?: string
-    fetch?: typeof globalThis.fetch
+    fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
     flushIntervalMs?: number
     maxBatchBytes?: number
     maxBatchSize?: number
@@ -26,9 +29,8 @@ export interface BrowserInsight<Events extends object> {
     ): void
 }
 
-type TrackArguments<Properties> = keyof Properties extends never
-    ? [properties?: Properties]
-    : [properties: Properties]
+type TrackArguments<Properties> =
+    Record<never, never> extends Properties ? [properties?: Properties] : [properties: Properties]
 
 interface QueuedEvent {
     bytes: number
@@ -42,7 +44,7 @@ const defaultMaxBatchSize = 20
 const defaultMaxQueueSize = 1000
 const defaultMaxRetries = 2
 const defaultRetryDelayMs = 100
-const envelopeBytes = new TextEncoder().encode('{"events":[]}').byteLength
+const envelopeBytes = 13
 
 export const createBrowserInsight = <Events extends object = InsightEventMap>(
     options: BrowserInsightOptions = {},
@@ -90,6 +92,9 @@ export const createBrowserInsight = <Events extends object = InsightEventMap>(
             queue.length = 0
             head = 0
             queuedBytes = 0
+        } else if (head >= 64 && head * 2 >= queue.length) {
+            queue.splice(0, head)
+            head = 0
         }
     }
 
@@ -131,7 +136,7 @@ export const createBrowserInsight = <Events extends object = InsightEventMap>(
             // oxlint-disable-next-line no-await-in-loop
             await delay(Math.min(retryDelayMs * 2 ** retries, 30_000))
         }
-        return { error: new Error('Insight relay delivery failed'), retries: maxRetries }
+        throw new Error('Unreachable retry termination')
     }
 
     const flush = (): Promise<void> => {
@@ -192,7 +197,7 @@ export const createBrowserInsight = <Events extends object = InsightEventMap>(
             const json = JSON.stringify({ name, properties: properties ?? {} })
             const bytes = encoder.encode(json).byteLength
             if (bytes + envelopeBytes > maxBatchBytes) {
-                report(new RangeError('Insight event exceeds maxBatchBytes'), {
+                report(new InsightError('INVALID_EVENT', 'Insight event exceeds maxBatchBytes'), {
                     dropped: 1,
                     reason: 'event-too-large',
                     retries: 0,
@@ -200,7 +205,7 @@ export const createBrowserInsight = <Events extends object = InsightEventMap>(
                 return
             }
             if (activeCount() >= maxQueueSize) {
-                report(new RangeError('Insight event queue is full'), {
+                report(new InsightError('INVALID_EVENT', 'Insight event queue is full'), {
                     dropped: 1,
                     reason: 'queue-overflow',
                     retries: 0,
@@ -229,7 +234,7 @@ const integer = (
     maximum = Number.MAX_SAFE_INTEGER,
 ) => {
     if (!Number.isSafeInteger(value) || value < minimum || value > maximum) {
-        throw new RangeError(`${name} must be an integer between ${minimum} and ${maximum}`)
+        throw invalidConfiguration(`${name} must be an integer between ${minimum} and ${maximum}`)
     }
     return value
 }
@@ -238,6 +243,7 @@ const resolveSameOriginEndpoint = (endpoint: string): string => {
     if (typeof location === 'undefined') return endpoint
 
     const url = new URL(endpoint, location.origin)
-    if (url.origin !== location.origin) throw new TypeError('Insight relay must be same-origin')
+    if (url.origin !== location.origin)
+        throw invalidConfiguration('Insight relay must be same-origin')
     return url.href
 }

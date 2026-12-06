@@ -3,7 +3,17 @@ name: Benchmarks
 on:
     push:
         branches: [main]
+        paths:
+            - packages/insight-ts/**
+            - package.json
+            - bun.lock
+            - .github/workflows/benchmarks.yml
     pull_request:
+        paths:
+            - packages/insight-ts/**
+            - package.json
+            - bun.lock
+            - .github/workflows/benchmarks.yml
     workflow_dispatch:
 
 permissions:
@@ -24,11 +34,11 @@ jobs:
                   node-version: 24
             - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
               with:
-                  bun-version: 1.4.2
+                  bun-version: 1.4.5
             - run: bun ci
             - run: bun --filter insight-ts bench:json
             - name: Adapt benchmark results for Bencher
-              # ponytail: Bencher 0.6.12 expects Vitest 4 JSON; remove when its adapter supports Vitest 5.
+              # workaround: Bencher 0.6.12 expects Vitest 4 JSON; remove when its adapter supports Vitest 5.
               run: |
                   jq -e --arg root "$GITHUB_WORKSPACE/packages/insight-ts/" '
                     if .success and .numTotalTests > 0 and

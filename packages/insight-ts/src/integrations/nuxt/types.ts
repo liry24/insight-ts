@@ -1,25 +1,27 @@
-export interface NuxtInsightHistoryOptions {
-    capabilities?: readonly string[]
-    scopes?: readonly string[]
-    tasks?: boolean
-}
-
 export interface NuxtInsightBrowserOptions {
+    /** The Scope that receives browser events when the config defines `scopes`. */
     scope?: string
 }
 
-export interface NuxtCloudflareProviderOptions {
-    webAnalytics?: boolean
+export interface NuxtInsightHistorySyncOptions {
+    /** A cron expression that runs the sync task on a schedule. */
+    cron?: string
+    /** How many days before now each scheduled sync covers. Defaults to 7. */
+    days?: number
 }
 
-export interface NuxtInsightProviderOptions {
-    cloudflare?: NuxtCloudflareProviderOptions
+export interface NuxtInsightHistoryOptions {
+    capabilities?: readonly string[]
+    scopes?: readonly string[]
+    /** The `insight:history:sync` Nitro task. `false` removes it. */
+    sync?: false | NuxtInsightHistorySyncOptions
 }
 
 export interface NuxtInsightModuleOptions {
+    /** The browser event relay at `/api/_insight/events`. `false` removes it. */
     browser?: false | NuxtInsightBrowserOptions
-    history?: NuxtInsightHistoryOptions
-    providers?: NuxtInsightProviderOptions
+    /** History in the `insight` storage mount. Disabled unless set. */
+    history?: false | NuxtInsightHistoryOptions
 }
 
 declare module 'nuxt/schema' {
@@ -29,9 +31,5 @@ declare module 'nuxt/schema' {
 
     interface NuxtOptions {
         insight?: NuxtInsightModuleOptions
-    }
-
-    interface NuxtHooks {
-        'nitro:config': (nitroConfig: unknown) => void
     }
 }
