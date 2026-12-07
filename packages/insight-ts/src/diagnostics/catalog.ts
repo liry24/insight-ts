@@ -1,7 +1,10 @@
 import { defineDiagnostics } from 'nostics'
 
-/** The documentation root. A code's page is `${diagnosticsDocsBase}/${code.toLowerCase()}`. */
+/** The error reference page. A code's entry is `${diagnosticsDocsBase}#${code.toLowerCase()}`. */
 export const diagnosticsDocsBase = 'https://insight.liria.me/errors'
+
+/** The documentation URL of a code: its entry on the error reference page. */
+export const docsOf = (code: string): string => `${diagnosticsDocsBase}#${code.toLowerCase()}`
 
 interface Message {
     readonly message: string
@@ -198,7 +201,7 @@ export const insightDiagnostics = defineDiagnostics({
         ...provider,
         ...warnings,
     },
-    docsBase: diagnosticsDocsBase,
+    docsBase: docsOf,
     reporters: [],
 })
 
@@ -210,6 +213,3 @@ export type InsightErrorCode = Exclude<InsightDiagnosticCode, `INSIGHT_W${string
 
 /** The codes of `meta.quality.warnings` from built-in Providers. */
 export type InsightWarningCode = Extract<InsightDiagnosticCode, `INSIGHT_W${string}`>
-
-/** The documentation URL of a code. */
-export const docsOf = (code: string): string => `${diagnosticsDocsBase}/${code.toLowerCase()}`

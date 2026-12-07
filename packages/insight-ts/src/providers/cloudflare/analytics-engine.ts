@@ -1,6 +1,5 @@
-import { defineMetricAdapter } from '../../core/adapter.ts'
+import { defineMetricAdapter, type MetricHistoryOptions } from '../../core/adapter.ts'
 import { invalidConfiguration, unsupported, type InsightError } from '../../core/errors.ts'
-import type { MetricHistoryOptions } from '../../core/materialize.ts'
 import type { CanonicalWhere, MetricRow, NormalizedMetricQuery } from '../../core/schema.ts'
 import { isRecord } from '../../core/shared.ts'
 import { fetchWithRetry } from '../shared/fetch-with-retry.ts'

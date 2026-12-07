@@ -1,10 +1,14 @@
 import { invalidQuery } from './errors.ts'
+import type { Grain } from './schema.ts'
 
 /** A half-open absolute range. Both ends are RFC 3339 timestamps with an explicit offset. */
 export interface TimeRange {
     from: string
     to: string
 }
+
+/** Every grain, from the finest to the coarsest. */
+export const grainOrder: readonly Grain[] = ['minute', 'hour', 'day', 'week', 'month', 'year']
 
 const timestampPattern =
     /^\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i
@@ -56,10 +60,7 @@ export const normalizeTimeRange = (range: TimeRange): TimeRange => {
     return { from: new Date(from).toISOString(), to: new Date(to).toISOString() }
 }
 
-export const utcBucketStart = (
-    epochMs: number,
-    grain: 'minute' | 'hour' | 'day' | 'week' | 'month' | 'year',
-): string => {
+export const utcBucketStart = (epochMs: number, grain: Grain): string => {
     if (grain === 'minute') return new Date(Math.floor(epochMs / 60_000) * 60_000).toISOString()
     if (grain === 'hour') return new Date(Math.floor(epochMs / 3_600_000) * 3_600_000).toISOString()
     if (grain === 'day')

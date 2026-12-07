@@ -1,6 +1,6 @@
 /**
- * The Insight diagnostics catalog. Every error and warning code has a `why`, a `fix`, and a
- * documentation page at `https://insight.liria.me/errors/<code>`.
+ * The Insight diagnostics catalog. Every error and warning code has a `why`, a `fix`, and an entry
+ * on the error reference page at `https://insight.liria.me/errors#<code>`.
  */
 import { Diagnostic } from 'nostics'
 

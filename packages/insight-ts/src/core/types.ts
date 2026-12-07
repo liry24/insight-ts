@@ -135,12 +135,15 @@ export type DimensionValueOf<TDefinition> =
 
 type SelectedKeys<T> = Extract<keyof T, string>
 
-/** A query against one adapter. A Scope accepts the union of its adapters' queries. */
+/**
+ * A query against one adapter. A Scope accepts the union of its adapters' queries. The keys of
+ * `TSelect` and `TGroupBy`, the selected Metrics and grouped dimensions, are what `orderBy` accepts.
+ */
 export type SingleAdapterQuery<
     TMetrics extends MetricDefinitions,
     TDimensions extends DimensionDefinitions,
-    TSelect extends SelectMap<TMetrics> = SelectMap<TMetrics>,
-    TGroupBy extends GroupByMap<TDimensions> = Record<never, never>,
+    TSelect = SelectMap<TMetrics>,
+    TGroupBy = Record<never, never>,
 > = {
     /** Compare the aggregate with another period. Adds `comparison` to the result. */
     readonly compare?: CompareInput
@@ -150,7 +153,7 @@ export type SingleAdapterQuery<
      */
     readonly fillMissing?: 0 | null
     /** Dimensions to split rows by, as `{ dimension: true }`. */
-    readonly groupBy?: TGroupBy
+    readonly groupBy?: GroupByMap<TDimensions>
     /** Which parts of the result to return. Defaults to `aggregate`, plus `rows` with `groupBy` or a grain. */
     readonly include?: IncludeOptions
     /** The most rows to return. */
@@ -160,7 +163,7 @@ export type SingleAdapterQuery<
         Record<SelectedKeys<TSelect> | SelectedKeys<TGroupBy>, 'asc' | 'desc'>
     >
     /** The Metrics to return, as `{ metric: true }`. One adapter must serve all of them. */
-    readonly select: TSelect
+    readonly select: SelectMap<TMetrics>
     /** Where results come from. Defaults to `auto`: History when it can answer, else the Provider. */
     readonly source?: QuerySource
     /** The time range: `{ from, to }` with explicit offsets, or `{ last: '7d' }`. */
@@ -227,9 +230,6 @@ type SelectKeys<TQuery> = TQuery extends { readonly select: infer TSelect }
 type GroupKeys<TQuery> = TQuery extends { readonly groupBy: infer TGroupBy }
     ? SelectedKeys<TGroupBy>
     : never
-type OrderKeys<TQuery> = TQuery extends { readonly orderBy: infer TOrderBy }
-    ? SelectedKeys<TOrderBy>
-    : never
 type IncludeKeys<TQuery> = TQuery extends { readonly include: infer TInclude }
     ? SelectedKeys<TInclude>
     : never
@@ -245,10 +245,6 @@ type OwnerOf<TAdapters, TMetric extends string> = TAdapters extends unknown
 
 type ScopeMetricKeys<TAdapters> = TAdapters extends unknown ? keyof MetricsOf<TAdapters> : never
 
-type QueryField =
-    | keyof SingleAdapterQuery<MetricDefinitions, DimensionDefinitions>
-    | typeof queryTypes
-
 /**
  * A compile-time query error. Its message appears in the editor where the value is wrong. It is an
  * object type because a literal intersected with another literal reduces the whole query to `never`.
@@ -260,23 +256,15 @@ export interface QueryTypeError<TMessage extends string> {
 type CrossAdapterError =
     QueryTypeError<'INSIGHT_Q2005: select Metrics that one adapter serves; query other adapters separately'>
 type UnknownMetricError = QueryTypeError<'INSIGHT_Q2002: unsupported Metric'>
-type UnknownDimensionError = QueryTypeError<'INSIGHT_Q2003: unsupported dimension'>
-type OrderByError =
-    QueryTypeError<'INSIGHT_Q2001: orderBy accepts only selected Metrics and groupBy dimensions'>
-type IncludeError = QueryTypeError<'INSIGHT_Q2001: include accepts only aggregate and rows'>
+type TimestampError =
+    QueryTypeError<'INSIGHT_Q2001: timestamps need an explicit offset, such as Z or +09:00'>
 type FillMissingError = QueryTypeError<'INSIGHT_Q2006: fillMissing requires time.grain'>
 type FillMissingGroupError =
     QueryTypeError<'INSIGHT_Q2001: fillMissing cannot be combined with groupBy'>
-type UnknownFieldError = QueryTypeError<'INSIGHT_Q2001: unknown query field'>
-
-type UnsupportedOperatorError =
-    QueryTypeError<'INSIGHT_Q2004: the dimension does not support this operator'>
-type TimestampError =
-    QueryTypeError<'INSIGHT_Q2001: timestamps need an explicit offset, such as Z or +09:00'>
 
 /**
- * A timestamp literal must carry an offset. A computed `string`, such as `toISOString()` returns,
- * is accepted here and validated when the query runs.
+ * A timestamp literal must carry an offset, which a template literal type cannot require of a
+ * `string`. A computed `string`, such as `toISOString()` returns, is validated when the query runs.
  */
 type TimestampCheck<TValue> = string extends TValue
     ? string
@@ -284,82 +272,31 @@ type TimestampCheck<TValue> = string extends TValue
       ? TValue
       : TimestampError
 
-type RangeCheck<TRange> = TRange extends {
-    readonly from: infer TFrom
-    readonly to: infer TTo
-}
+type RangeCheck<TRange> = TRange extends { readonly from: infer TFrom; readonly to: infer TTo }
     ? { readonly from: TimestampCheck<TFrom>; readonly to: TimestampCheck<TTo> }
-    : { readonly from: Rfc3339Timestamp; readonly to: Rfc3339Timestamp }
+    : unknown
 
-type TimeCheck<TQuery> = TQuery extends { readonly time: infer TTime }
-    ? TTime extends { readonly last: unknown }
-        ? { readonly grain?: Grain; readonly last: RelativeDuration }
-        : RangeCheck<TTime> & { readonly grain?: Grain }
-    : QueryTimeInput
+/** What the query's own values add to its adapter's query type. */
+type ValueChecks<TQuery> = {
+    readonly [K in Extract<keyof TQuery, 'compare' | 'time'>]: RangeCheck<TQuery[K]>
+} & (TQuery extends { readonly fillMissing: unknown }
+    ? HasGrain<TQuery> extends false
+        ? { readonly fillMissing: FillMissingError }
+        : HasGroups<TQuery> extends true
+          ? { readonly fillMissing: FillMissingGroupError }
+          : unknown
+    : unknown)
 
-type CompareCheck<TQuery> = TQuery extends { readonly compare: infer TCompare }
-    ? TCompare extends string
-        ? 'previous_period'
-        : RangeCheck<TCompare>
-    : CompareInput
-
-type ConditionCheck<TDefinition, TCondition> = TCondition extends object
-    ? {
-          readonly [O in keyof TCondition]: O extends OperatorOf<TDefinition>
-              ? OperatorValue<O, ValueOfType<DimensionTypeOf<TDefinition>>>
-              : UnsupportedOperatorError
-      }
-    : 'eq' extends OperatorOf<TDefinition>
-      ? ValueOfType<DimensionTypeOf<TDefinition>>
-      : UnsupportedOperatorError
-
-/** Checks each top-level `where` field and operator against the adapter's dimensions. */
-type WhereCheck<TDimensions extends DimensionDefinitions, TQuery> = TQuery extends {
-    readonly where: infer TWhere
-}
-    ? {
-          readonly [K in keyof TWhere]: K extends 'AND' | 'OR'
-              ? readonly Where<TDimensions>[]
-              : K extends 'NOT'
-                ? Where<TDimensions>
-                : K extends keyof TDimensions
-                  ? ConditionCheck<TDimensions[K], TWhere[K]>
-                  : UnknownDimensionError
-      }
-    : Where<TDimensions>
-
-type AdapterQueryCheck<
-    TAdapter,
-    TQuery,
-    TMetrics extends MetricDefinitions = MetricsOf<TAdapter>,
-    TDimensions extends DimensionDefinitions = DimensionsOf<TAdapter>,
-> = {
-    readonly compare?: CompareCheck<TQuery>
-    readonly fillMissing?: HasGrain<TQuery> extends true
-        ? HasGroups<TQuery> extends true
-            ? FillMissingGroupError
-            : 0 | null
-        : FillMissingError
-    readonly groupBy?: {
-        readonly [K in GroupKeys<TQuery>]: K extends keyof TDimensions
-            ? true
-            : UnknownDimensionError
-    }
-    readonly include?: IncludeOptions & {
-        readonly [K in IncludeKeys<TQuery>]: K extends 'aggregate' | 'rows' ? true : IncludeError
-    }
-    readonly limit?: number
-    readonly orderBy?: {
-        readonly [K in OrderKeys<TQuery>]: K extends SelectKeys<TQuery> | GroupKeys<TQuery>
-            ? 'asc' | 'desc'
-            : OrderByError
-    }
-    readonly select: SelectMap<TMetrics>
-    readonly source?: QuerySource
-    readonly time: TimeCheck<TQuery>
-    readonly timezone?: string
-    readonly where?: WhereCheck<TDimensions, TQuery>
-} & { readonly [K in Exclude<keyof TQuery, QueryField>]: UnknownFieldError }
+/** The query type of the adapter that serves the query, with `orderBy` limited to its selection. */
+type AdapterQuery<TAdapter, TQuery> = TAdapter extends unknown
+    ? SingleAdapterQuery<
+          MetricsOf<TAdapter>,
+          DimensionsOf<TAdapter>,
+          { readonly [K in SelectKeys<TQuery>]: true },
+          { readonly [K in GroupKeys<TQuery>]: true }
+      > &
+          ValueChecks<TQuery>
+    : never
 
 /**
  * The loosest query shape. Inference accepts it so that `CheckedQuery` reports each mistake on the
@@ -370,17 +307,21 @@ type QueryShape = { readonly select: object; readonly time: object }
 /** What a Scope's `query` and `defineQuery` infer a query against. */
 export type QueryConstraint<TAdapters> = ScopeQuery<TAdapters> | QueryShape
 
-/** Checks a query against the one adapter that serves its selected Metrics. */
-export type CheckedQuery<TAdapters, TQuery> = TQuery &
-    ([OwnerOf<TAdapters, SelectKeys<TQuery>>] extends [never]
-        ? {
-              readonly select: {
-                  readonly [K in SelectKeys<TQuery>]: K extends ScopeMetricKeys<TAdapters>
-                      ? CrossAdapterError
-                      : UnknownMetricError
-              }
+/**
+ * Checks a query against the one adapter that serves its selected Metrics, or reports the Metrics
+ * no single adapter serves. The `TQuery` branch is where TypeScript infers the query from.
+ */
+export type CheckedQuery<TAdapters, TQuery> = [OwnerOf<TAdapters, SelectKeys<TQuery>>] extends [
+    never,
+]
+    ? TQuery & {
+          readonly select: {
+              readonly [K in SelectKeys<TQuery>]: K extends ScopeMetricKeys<TAdapters>
+                  ? CrossAdapterError
+                  : UnknownMetricError
           }
-        : AdapterQueryCheck<OwnerOf<TAdapters, SelectKeys<TQuery>>, TQuery>)
+      }
+    : AdapterQuery<OwnerOf<TAdapters, SelectKeys<TQuery>>, TQuery>
 
 type IncludedParts<TQuery> = [IncludeKeys<TQuery>] extends [never]
     ? HasGroups<TQuery> extends true

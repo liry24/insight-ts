@@ -5,7 +5,6 @@ import {
     requireRecord,
     unsupportedDimension,
 } from './errors.ts'
-import { metricHistory, type MetricHistoryOptions } from './materialize.ts'
 import type {
     AdapterExecutionContext,
     Awaitable,
@@ -13,6 +12,8 @@ import type {
     DimensionDefinitions,
     DimensionValue,
     DimensionValueType,
+    HistoryCapability,
+    HistoryGrain,
     MetricAdapterDefinition,
     MetricAdapterOutput,
     MetricData,
@@ -24,6 +25,22 @@ import type {
 } from './schema.ts'
 import { compareStrings, isRecord } from './shared.ts'
 import { normalizeTimestamp } from './time.ts'
+import { isTimeZone } from './zoned.ts'
+
+/** What History captures for one Metric adapter. Only additive Metrics and their ratios are stored. */
+export interface MetricHistoryOptions {
+    /** Dimensions to capture. Restored queries may group by any subset. Defaults to none. */
+    dimensions?: readonly string[]
+    /**
+     * Bucket sizes the adapter can capture; the History plugin stores the ones it is configured
+     * with. Defaults to `['day']`.
+     */
+    grains?: readonly HistoryGrain[]
+    /** Metrics to restore. Defaults to every additive Metric and every ratio of them. */
+    metrics?: readonly string[]
+    /** IANA timezone of buckets and storage partitions. Defaults to `UTC`. */
+    timezone?: string
+}
 
 /** The options of `defineMetricAdapter`. */
 export interface MetricAdapterOptions<
@@ -74,7 +91,7 @@ export const defineMetricAdapter = <
     const history =
         options.history === false
             ? undefined
-            : metricHistory(options.metrics, dimensions, options.history ?? {})
+            : historyCapability(options.metrics, dimensions, options.history ?? {})
     const adapter: MetricAdapterDefinition<TMetrics, TDimensions> = {
         dimensions,
         async execute(query, context) {
@@ -147,6 +164,70 @@ const validateMetricDefinitions = (definitions: MetricDefinitions): void => {
             throw invalidConfiguration(`Metric "${metric}" ratio inputs must be declared metrics`)
         }
     }
+}
+
+/**
+ * The `sum` and `count` Metrics a Metric is computed from: itself, or the inputs of both sides of a
+ * ratio. `undefined` when History cannot reproduce the Metric exactly from smaller buckets.
+ */
+export const additiveInputs = (
+    definitions: MetricDefinitions,
+    metric: string,
+    seen: ReadonlySet<string> = new Set(),
+): readonly string[] | undefined => {
+    const aggregation = Object.hasOwn(definitions, metric)
+        ? definitions[metric]!.aggregation
+        : undefined
+    if (aggregation === 'sum' || aggregation === 'count') return [metric]
+    if (typeof aggregation !== 'object' || aggregation.kind !== 'ratio' || seen.has(metric)) {
+        return undefined
+    }
+    const next = new Set(seen).add(metric)
+    const numerator = additiveInputs(definitions, aggregation.numerator, next)
+    const denominator = additiveInputs(definitions, aggregation.denominator, next)
+    return numerator && denominator ? [...numerator, ...denominator] : undefined
+}
+
+/**
+ * History stores time-bucketed rows of additive Metrics: sums of additive values and ratios of those
+ * sums are exact for any bucket-aligned range. This declares what History can capture; the History
+ * plugin stores and restores it.
+ */
+const historyCapability = (
+    definitions: MetricDefinitions,
+    dimensionDefinitions: DimensionDefinitions,
+    options: MetricHistoryOptions,
+): HistoryCapability | undefined => {
+    const grains = options.grains ?? ['day']
+    const timezone = options.timezone ?? 'UTC'
+    if (
+        !Array.isArray(grains) ||
+        grains.length === 0 ||
+        grains.some((grain) => grain !== 'day' && grain !== 'hour')
+    ) {
+        throw invalidConfiguration('Metric History grains must list "day", "hour", or both')
+    }
+    if (!isTimeZone(timezone)) {
+        throw invalidConfiguration(`Invalid Metric History timezone "${timezone}"`)
+    }
+    const metrics =
+        options.metrics ??
+        Object.keys(definitions).filter((metric) => additiveInputs(definitions, metric))
+    for (const metric of metrics) {
+        if (!additiveInputs(definitions, metric)) {
+            throw invalidConfiguration(
+                `History metric "${metric}" must be additive or a ratio of additive metrics`,
+            )
+        }
+    }
+    if (metrics.length === 0) return undefined
+    const dimensions = options.dimensions ?? []
+    for (const dimension of dimensions) {
+        if (!Object.hasOwn(dimensionDefinitions, dimension)) {
+            throw invalidConfiguration(`Unknown History dimension "${dimension}"`)
+        }
+    }
+    return { dimensions, grains: [...new Set(grains)], metrics, timezone }
 }
 
 export const defaultOperators = (type: DimensionValueType): readonly WhereOperator[] => [

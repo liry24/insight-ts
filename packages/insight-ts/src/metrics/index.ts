@@ -2,8 +2,11 @@
  * The API for writing Metric adapters and custom Providers. Applications query through
  * `createInsight` and need nothing from this entrypoint.
  */
-export { defineMetricAdapter, type MetricAdapterOptions } from '../core/adapter.ts'
-export type { MetricHistoryOptions } from '../core/materialize.ts'
+export {
+    defineMetricAdapter,
+    type MetricAdapterOptions,
+    type MetricHistoryOptions,
+} from '../core/adapter.ts'
 export type {
     AdapterExecutionContext,
     AdapterExecutionResult,
@@ -16,8 +19,6 @@ export type {
     Grain,
     HistoryCapability,
     HistoryGrain,
-    HistoryMaterializer,
-    HistoryPart,
     MetricAdapterDefinition,
     MetricAdapterOutput,
     MetricAggregation,

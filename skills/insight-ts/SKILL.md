@@ -43,7 +43,7 @@ const result = await insight.query({
 
 ## Errors
 
-- Errors have `code` (`INSIGHT_C1xxx` configuration, `Q2xxx` query, `E3xxx` events, `H4xxx` History, `P5xxx` Provider), `message`, `fix`, and `docs` (a page at https://insight.liria.me/errors/<code in lower case>). Read `fix` before changing code.
+- Errors have `code` (`INSIGHT_C1xxx` configuration, `Q2xxx` query, `E3xxx` events, `H4xxx` History, `P5xxx` Provider), `message`, `fix`, and `docs` (its entry at https://insight.liria.me/errors#<code in lower case>). Read `fix` before changing code.
 - `insight.query(query, { throw: false })` resolves `{ ok: true, data, meta }` or `{ ok: false, error }`.
 - `isProviderError(error) && error.retryable` marks transient Provider failures (`INSIGHT_P5002`).
 - `insight.validateConfig()` reports missing credentials without I/O.

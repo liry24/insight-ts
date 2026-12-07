@@ -1,5 +1,7 @@
 /* oxlint-disable unicorn/consistent-function-scoping */
 
+import { readFile } from 'node:fs/promises'
+
 import { describe, expect, expectTypeOf, it, vi } from 'vitest'
 
 import {
@@ -252,7 +254,7 @@ describe('query results', () => {
         expect(!invalid.ok && invalid.error).toMatchObject({
             code: 'INSIGHT_Q2002',
             data: { metric: 'spen', suggestion: 'spent' },
-            docs: 'https://insight.liria.me/errors/insight_q2002',
+            docs: 'https://insight.liria.me/errors#insight_q2002',
             fix: 'Did you mean "spent"?',
             message: 'Unsupported Metric: spen',
         })
@@ -278,15 +280,27 @@ describe('diagnostics', () => {
         expect(error).toMatchObject({
             code: 'INSIGHT_P5002',
             data: { provider: 'cloudflare', providerCode: 'RATE', retryable: true, status: 429 },
-            docs: 'https://insight.liria.me/errors/insight_p5002',
+            docs: 'https://insight.liria.me/errors#insight_p5002',
             provider: 'cloudflare',
             retryable: true,
             status: 429,
         })
         expect(new ProviderError('app', 'Denied', { retryable: false }).code).toBe('INSIGHT_P5001')
         expect(formatDiagnostic(error)).toContain(
-            'see: https://insight.liria.me/errors/insight_p5002',
+            'see: https://insight.liria.me/errors#insight_p5002',
         )
+    })
+
+    it('documents every code under its own heading, which docs links target', async () => {
+        const page = await readFile(
+            new URL('../../../apps/docs/content/8.errors/00.index.md', import.meta.url),
+            'utf8',
+        )
+        // Headings become anchors such as #insight_q2002, the fragment of each `docs` URL.
+        const headings = [...page.matchAll(/^### (INSIGHT_[A-Z]\d{4})$/gm)].map(([, code]) => code)
+
+        expect(new Set(headings)).toEqual(new Set(Object.keys(insightDiagnostics)))
+        expect(headings).toHaveLength(Object.keys(insightDiagnostics).length)
     })
 
     it('does not treat warnings or foreign errors as thrown Insight errors', () => {

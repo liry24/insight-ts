@@ -94,7 +94,7 @@ if (!result.ok) console.error(result.error.code, result.error.fix, result.error.
 - `meta.quality` has `sampled`, `sampleRate`, `approximate`, `partial`, `source`, and `INSIGHT_W6xxx` `warnings`, which are reported, never thrown.
 - `validateConfig(options)` and `insight.validateConfig()` list configuration problems without I/O.
 
-Each code has a page at `https://insight.liria.me/errors/<code in lower case>`.
+Each code has an entry at `https://insight.liria.me/errors#<code in lower case>`.
 
 ## Plugins and hooks
 

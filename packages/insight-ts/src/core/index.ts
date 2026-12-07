@@ -4,7 +4,8 @@ export {
     defineProvider,
     type InsightConfigOptions,
 } from './config.ts'
-export { createInsight, validateConfig } from './insight.ts'
+export { createInsight } from './insight.ts'
+export { validateConfig } from './validate.ts'
 export { isInsightError, isProviderError, ProviderError } from './errors.ts'
 export type {
     InsightError,

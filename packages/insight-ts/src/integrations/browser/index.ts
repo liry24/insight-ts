@@ -9,14 +9,14 @@ export type InsightEventMap = Record<string, Record<string, unknown>>
 /** An error of the browser client. `code` matches the server diagnostics catalog. */
 export interface BrowserInsightError extends Error {
     readonly code: 'INSIGHT_C1002' | 'INSIGHT_E3001'
-    /** The code's documentation page. */
+    /** The code's entry on the error reference page. */
     readonly docs: string
 }
 
 const browserError = (code: BrowserInsightError['code'], message: string): BrowserInsightError =>
     Object.assign(new Error(message), {
         code,
-        docs: `https://insight.liria.me/errors/${code.toLowerCase()}`,
+        docs: `https://insight.liria.me/errors#${code.toLowerCase()}`,
         name: code,
     })
 

@@ -63,7 +63,7 @@ if (relayed.status !== 204 || delivered.join() !== 'ping') throw new Error('Pack
 
 const rejected = await insight.query({ select: { value: true }, time: { from: String('2026-08-01'), to: time.to } }).catch((error: unknown) => error)
 if (!isInsightError(rejected) || !insightDiagnostics.INSIGHT_Q2001.is(rejected)) throw new Error('Packed diagnostics failed')
-if (!formatDiagnostic(rejected).includes('https://insight.liria.me/errors/insight_q2001')) throw new Error('Packed docs links failed')
+if (!formatDiagnostic(rejected).includes('https://insight.liria.me/errors#insight_q2001')) throw new Error('Packed docs links failed')
 const unavailable = new ProviderError('app', 'Unavailable', { status: 503 })
 if (!isProviderError(unavailable) || !insightDiagnostics.INSIGHT_P5002.is(unavailable)) throw new Error('Packed ProviderError failed')
 const validation = validateConfig({ providers: [cloudflareWebAnalytics({ siteTag: 'site' })] })

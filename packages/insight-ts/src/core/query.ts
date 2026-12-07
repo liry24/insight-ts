@@ -7,7 +7,6 @@ import {
     unsupportedDimension,
     unsupportedMetric,
 } from './errors.ts'
-import { grainOrder } from './materialize.ts'
 import type {
     AdapterExecutionResult,
     Grain,
@@ -17,7 +16,7 @@ import type {
     NormalizedMetricQuery,
 } from './schema.ts'
 import { closest, isRecord } from './shared.ts'
-import { normalizeTimeRange, type TimeRange } from './time.ts'
+import { grainOrder, normalizeTimeRange, type TimeRange } from './time.ts'
 import type { QuerySource } from './types.ts'
 import { floorGrain, isTimeZone, nextGrain, shiftDays } from './zoned.ts'
 

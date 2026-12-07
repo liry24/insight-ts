@@ -10,7 +10,7 @@ Read `AGENTS.md`, `docs/architecture.md`, `UPSTREAM.md`, and the target package 
 ## Workflow
 
 1. Trace every contract change from the public entrypoint through implementation, tests, `docs/architecture.md`, `apps/docs`, and `README.md`.
-2. Reuse core primitives (`core/shared.ts`, `core/errors.ts`, `core/zoned.ts`, `diagnostics/catalog.ts`) and runtime-native Web APIs before adding helpers or dependencies. Every new error or warning gets an `INSIGHT_*` code in the catalog and a page in `apps/docs/content/8.errors`.
+2. Reuse core primitives (`core/shared.ts`, `core/errors.ts`, `core/zoned.ts`, `diagnostics/catalog.ts`) and runtime-native Web APIs before adding helpers or dependencies. Every new error or warning gets an `INSIGHT_*` code in the catalog and an entry on the single error reference page, `apps/docs/content/8.errors/00.index.md`.
 3. Keep the consumer agent assets current: `skills/insight-ts/SKILL.md`, the `llms` notes in `apps/docs/nuxt.config.ts`, and `packages/insight-ts/README.md`.
 4. Implement only real capabilities without speculative options or compatibility shims.
 

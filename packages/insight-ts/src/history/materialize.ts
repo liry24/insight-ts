@@ -1,129 +1,56 @@
-import { historyCorrupt, invalidConfiguration } from './errors.ts'
+import { additiveInputs } from '../core/adapter.ts'
+import { historyCorrupt, invalidConfiguration } from '../core/errors.ts'
 import type {
-    DimensionDefinitions,
+    AdapterExecutionResult,
     DimensionValue,
-    Grain,
-    HistoryCapability,
     HistoryGrain,
-    HistoryMaterializer,
-    MetricDefinitions,
+    MetricMeta,
     MetricRow,
     MetricValues,
-} from './schema.ts'
-import { compareStrings } from './shared.ts'
-import { utcBucketStart } from './time.ts'
-import { isTimeZone, isZonedBoundary } from './zoned.ts'
+    NormalizedMetricQuery,
+    QueryQuality,
+} from '../core/schema.ts'
+import { compareStrings } from '../core/shared.ts'
+import { grainOrder, utcBucketStart, type TimeRange } from '../core/time.ts'
+import type { PluginAdapter } from '../core/types.ts'
+import { isTimeZone, isZonedBoundary } from '../core/zoned.ts'
 
-/** What History captures for one Metric adapter. Only additive Metrics and their ratios are stored. */
-export interface MetricHistoryOptions {
-    /** Dimensions to capture. Restored queries may group by any subset. Defaults to none. */
-    dimensions?: readonly string[]
-    /**
-     * Bucket sizes the adapter can capture; the History plugin stores the ones it is configured
-     * with. Defaults to `['day']`.
-     */
-    grains?: readonly HistoryGrain[]
-    /** Metrics to restore. Defaults to every additive Metric and every ratio of them. */
-    metrics?: readonly string[]
-    /** IANA timezone of buckets and storage partitions. Defaults to `UTC`. */
-    timezone?: string
+/** One time slice of History input: a stored partition or a live result for an uncovered range. */
+export interface HistoryPart {
+    meta?: MetricMeta
+    payload: unknown
+    quality?: QueryQuality
+    /** The range this part answers. Restoration keeps only the payload inside it. */
+    range: TimeRange
 }
-
-export const grainOrder: readonly Grain[] = ['minute', 'hour', 'day', 'week', 'month', 'year']
 
 /**
- * History stores time-bucketed rows of additive Metrics. Sums of additive values and ratios of
- * those sums are exact for any bucket-aligned range, so History answers only those queries; every
- * other query runs live.
+ * Stores and restores one adapter's buckets of one grain. Each stored row is
+ * `[time, ...dimensions, ...additive Metrics]`; `signature` names that shape, so a changed shape
+ * starts new History.
  */
-export const metricHistory = (
-    definitions: MetricDefinitions,
-    dimensionDefinitions: DimensionDefinitions,
-    options: MetricHistoryOptions,
-): HistoryCapability | undefined => {
-    const grains = options.grains ?? ['day']
-    const timezone = options.timezone ?? 'UTC'
-    if (
-        !Array.isArray(grains) ||
-        grains.length === 0 ||
-        grains.some((grain) => grain !== 'day' && grain !== 'hour')
-    ) {
-        throw invalidConfiguration('Metric History grains must list "day", "hour", or both')
-    }
-    if (!isTimeZone(timezone)) {
-        throw invalidConfiguration(`Invalid Metric History timezone "${timezone}"`)
-    }
-    const inputs = (metric: string, seen = new Set<string>()): readonly string[] | undefined => {
-        const definition = Object.hasOwn(definitions, metric) ? definitions[metric] : undefined
-        if (!definition || seen.has(metric)) return undefined
-        if (definition.aggregation === 'sum' || definition.aggregation === 'count') return [metric]
-        if (typeof definition.aggregation !== 'object' || definition.aggregation.kind !== 'ratio') {
-            return undefined
-        }
-        const next = new Set(seen).add(metric)
-        const numerator = inputs(definition.aggregation.numerator, next)
-        const denominator = inputs(definition.aggregation.denominator, next)
-        return numerator && denominator ? [...numerator, ...denominator] : undefined
-    }
-    const selected = options.metrics ?? Object.keys(definitions).filter((metric) => inputs(metric))
-    for (const metric of selected) {
-        if (!inputs(metric)) {
-            throw invalidConfiguration(
-                `History metric "${metric}" must be additive or a ratio of additive metrics`,
-            )
-        }
-    }
-    if (selected.length === 0) return undefined
-    const restorable = new Set(selected)
-    const stored = [...new Set(selected.flatMap((metric) => inputs(metric)!))].toSorted(
-        compareStrings,
-    )
-    const dimensions = options.dimensions ?? []
-    for (const dimension of dimensions) {
-        if (!Object.hasOwn(dimensionDefinitions, dimension)) {
-            throw invalidConfiguration(`Unknown History dimension "${dimension}"`)
-        }
-    }
-    const shape: Shape = {
-        definitions,
-        dimensions,
-        restorable,
-        stored,
-        timezone,
-    }
-    const materializers = new Map<HistoryGrain, HistoryMaterializer>()
-    return {
-        dimensions,
-        grains: [...new Set(grains)],
-        materializer(grain) {
-            if (grain !== 'day' && grain !== 'hour') {
-                throw invalidConfiguration('History grain must be "day" or "hour"')
-            }
-            let materializer = materializers.get(grain)
-            if (!materializer) {
-                materializer = materializerFor(shape, grain)
-                materializers.set(grain, materializer)
-            }
-            return materializer
-        },
-        metrics: selected,
-        timezone,
-    }
+export interface Materializer {
+    /** Whether History holds what `query` needs. Otherwise only the live Provider can answer it. */
+    answers(query: NormalizedMetricQuery): boolean
+    /** The Provider query that captures `range`. */
+    capture(range: TimeRange): NormalizedMetricQuery
+    readonly grain: HistoryGrain
+    restore(query: NormalizedMetricQuery, parts: readonly HistoryPart[]): AdapterExecutionResult
+    readonly signature: string
+    /** Convert a captured result to a JSON payload. */
+    store(result: AdapterExecutionResult): unknown
+    readonly timezone: string
 }
 
-interface Shape {
-    definitions: MetricDefinitions
-    dimensions: readonly string[]
-    restorable: ReadonlySet<string>
-    stored: readonly string[]
-    timezone: string
-}
-
-const materializerFor = (
-    { definitions, dimensions, restorable, stored, timezone }: Shape,
-    grain: HistoryGrain,
-): HistoryMaterializer => {
-    const dimensionSet = new Set(dimensions)
+export const materializerFor = (adapter: PluginAdapter, grain: HistoryGrain): Materializer => {
+    const { history, metrics: definitions } = adapter.definition
+    const { dimensions, metrics: restorable, timezone } = history!
+    const inputs = restorable.map((metric) => additiveInputs(definitions, metric))
+    if (!isTimeZone(timezone) || inputs.some((list) => list === undefined)) {
+        throw invalidConfiguration(`Adapter "${adapter.id}" declares History it cannot restore`)
+    }
+    const stored = [...new Set(inputs.flatMap((list) => list!))].toSorted(compareStrings)
+    const restorableSet = new Set(restorable)
     const dimensionColumn = new Map(dimensions.map((dimension, index) => [dimension, 1 + index]))
     const storedSlot = new Map(stored.map((metric, index) => [metric, index]))
     const storedCount = stored.length
@@ -160,6 +87,32 @@ const materializerFor = (
     }
 
     return {
+        answers(query) {
+            if (query.where !== undefined || query.timezone !== timezone) return false
+            if (
+                !isZonedBoundary(Date.parse(query.time.from), grain, timezone) ||
+                !isZonedBoundary(Date.parse(query.time.to), grain, timezone)
+            ) {
+                return false
+            }
+            if (
+                query.metrics.some((metric) => !restorableSet.has(metric)) ||
+                query.dimensions.some((dimension) => !dimensionColumn.has(dimension))
+            ) {
+                return false
+            }
+            if (!query.include.rows) return true
+            // Restored rows sort by time and dimensions; native orders stay with the Provider.
+            if (query.orderBy !== undefined) return false
+            if (query.grain === undefined) {
+                return query.dimensions.length > 0 && query.limit === undefined
+            }
+            return (
+                grainOrder.indexOf(query.grain) >= grainIndex &&
+                (query.grain === grain || timezone === 'UTC') &&
+                (query.limit === undefined || query.dimensions.length === 0)
+            )
+        },
         capture: (time) => ({
             dimensions,
             grain,
@@ -169,38 +122,6 @@ const materializerFor = (
             timezone,
         }),
         grain,
-        range(query) {
-            if (query.where !== undefined || query.timezone !== timezone) return undefined
-            const from = Date.parse(query.time.from)
-            const to = Date.parse(query.time.to)
-            if (!isZonedBoundary(from, grain, timezone) || !isZonedBoundary(to, grain, timezone)) {
-                return undefined
-            }
-            if (
-                query.metrics.some((metric) => !restorable.has(metric)) ||
-                query.dimensions.some((dimension) => !dimensionSet.has(dimension))
-            ) {
-                return undefined
-            }
-            if (query.include.rows) {
-                // Restored rows sort by time and dimensions; native orders stay with the Provider.
-                if (query.orderBy !== undefined) return undefined
-                if (query.grain === undefined && query.dimensions.length === 0) return undefined
-                if (query.grain !== undefined && grainOrder.indexOf(query.grain) < grainIndex) {
-                    return undefined
-                }
-                if (query.grain !== undefined && query.grain !== grain && timezone !== 'UTC') {
-                    return undefined
-                }
-                if (
-                    query.limit !== undefined &&
-                    (query.grain === undefined || query.dimensions.length > 0)
-                ) {
-                    return undefined
-                }
-            }
-            return query.time
-        },
         restore(query, parts) {
             const from = Date.parse(query.time.from)
             const to = Date.parse(query.time.to)

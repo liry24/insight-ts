@@ -1,6 +1,5 @@
-import { defineMetricAdapter } from '../../core/adapter.ts'
+import { defineMetricAdapter, type MetricHistoryOptions } from '../../core/adapter.ts'
 import { unsupported } from '../../core/errors.ts'
-import type { MetricHistoryOptions } from '../../core/materialize.ts'
 import { sortRows } from '../../core/rows.ts'
 import type {
     MetricAdapterOutput,

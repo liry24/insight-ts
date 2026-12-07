@@ -111,7 +111,7 @@ export interface MetricRow {
 
 /**
  * A data-quality notice. Built-in Providers use `INSIGHT_W6xxx` codes, documented at
- * `https://insight.liria.me/errors/<code>`; custom adapters may use their own.
+ * `https://insight.liria.me/errors#<code>`; custom adapters may use their own.
  */
 export interface Warning {
     code: InsightWarningCode | (string & {})
@@ -183,40 +183,16 @@ export interface AdapterExecutionContext {
 /** Time buckets History stores. Partitions span one day of hours or one month of days. */
 export type HistoryGrain = 'day' | 'hour'
 
-/** One time slice of History input: a stored partition or a live result for an uncovered range. */
-export interface HistoryPart {
-    meta?: MetricMeta
-    payload: unknown
-    quality?: QueryQuality
-    /** The range this part answers. Restoration keeps only the payload inside it. */
-    range: TimeRange
-}
-
 /**
- * How an adapter stores and restores History. A materializer captures time-bucketed data in one
- * fixed shape; `signature` identifies that shape, so a changed shape starts new History.
+ * What History can capture for one adapter: additive Metrics, and ratios of them, in time buckets.
+ * The History plugin picks the grains it stores and does the storing and restoring.
  */
-export interface HistoryMaterializer {
-    capture(range: TimeRange): NormalizedMetricQuery
-    readonly grain: HistoryGrain
-    /** The range History can answer for `query`, or `undefined` when only the live Provider can. */
-    range(query: NormalizedMetricQuery): TimeRange | undefined
-    restore(query: NormalizedMetricQuery, parts: readonly HistoryPart[]): AdapterExecutionResult
-    readonly signature: string
-    /** Convert a captured result to a JSON payload. */
-    store(result: AdapterExecutionResult): unknown
-    readonly timezone: string
-}
-
-/** What History can store and restore for one adapter. The History plugin picks the grains. */
 export interface HistoryCapability {
     /** Dimensions History captures. Restored queries may group by any subset. */
     readonly dimensions: readonly string[]
     /** Bucket sizes this adapter can capture. */
     readonly grains: readonly HistoryGrain[]
-    /** The materializer that stores and restores buckets of `grain`. */
-    materializer(grain: HistoryGrain): HistoryMaterializer
-    /** Metrics History can restore. */
+    /** Metrics History can restore: `sum` and `count` Metrics, and ratios of them. */
     readonly metrics: readonly string[]
     /** IANA time zone of buckets and storage partitions. */
     readonly timezone: string
