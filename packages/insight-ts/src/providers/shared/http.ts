@@ -1,4 +1,4 @@
-import { invalidConfiguration, ProviderError } from '../../core/errors.ts'
+import { invalidConfiguration, networkError, ProviderError } from '../../core/errors.ts'
 import { fetchWithRetry, type Fetch } from './fetch-with-retry.ts'
 
 export type { Fetch } from './fetch-with-retry.ts'
@@ -31,10 +31,13 @@ export const readJson = async (
     response: Response,
     provider: string,
     product: string,
+    signal?: AbortSignal,
 ): Promise<unknown> => {
     try {
         return await response.json()
     } catch (cause) {
+        signal?.throwIfAborted()
+        if (!(cause instanceof SyntaxError)) throw networkError(provider, cause)
         if (!response.ok) return undefined
         throw new ProviderError(provider, `${product} returned invalid JSON`, {
             cause,
@@ -68,5 +71,8 @@ export const postRequest = async (
     }
     if (options.signal) init.signal = options.signal
     const response = await fetchWithRetry(fetcher, url, init, { provider: options.provider })
-    return { payload: await readJson(response, options.provider, options.product), response }
+    return {
+        payload: await readJson(response, options.provider, options.product, options.signal),
+        response,
+    }
 }
