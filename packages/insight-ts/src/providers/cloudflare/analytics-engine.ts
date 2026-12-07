@@ -201,7 +201,7 @@ const rowsStatement = (
     }
     const bucket =
         query.grain === 'week'
-            ? 'toStartOfWeek(timestamp, 1)'
+            ? 'toStartOfWeek(timestamp)'
             : `toStartOfInterval(timestamp, INTERVAL '1' ${intervalUnits[query.grain]!})`
     return `SELECT ${bucket} AS time, ${measures} FROM ${dataset} WHERE ${where} GROUP BY time ORDER BY ${order ? `${order}, time ASC` : 'time ASC'} LIMIT ${fetched} FORMAT JSON`
 }
@@ -258,11 +258,9 @@ const isRow = (value: unknown, query: NormalizedMetricQuery | undefined): value 
  */
 const sqlTime = (value: string): string => {
     if (!isNormalizedUtcIso(value)) throw invalidQuery(`Invalid Analytics Engine time ${value}`)
-    const seconds = `${value.slice(0, 10)} ${value.slice(11, 19)}`
-    const milliseconds = value.slice(20, 23)
-    return milliseconds === '000'
-        ? `toDateTime('${seconds}')`
-        : `toDateTime64('${seconds}.${milliseconds}', 3)`
+    // Analytics Engine timestamps have second precision; ceiling both ends preserves [from, to).
+    const rounded = new Date(Math.ceil(Date.parse(value) / 1000) * 1000).toISOString()
+    return `toDateTime('${rounded.slice(0, 10)} ${rounded.slice(11, 19)}')`
 }
 
 /** A SQL string literal: quotes are doubled and backslashes, which escape in ClickHouse, too. */
