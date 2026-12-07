@@ -97,20 +97,20 @@ const analyticsEngineAdapter = (options: CloudflareAnalyticsEngineOptions, datas
                 }
                 return data
             }
+            const capped = query.limit === undefined || query.limit > maximumRows
             const limit = Math.min(query.limit ?? maximumRows, maximumRows)
             const aggregateStatement = `SELECT ${measures} FROM ${dataset} WHERE ${where} FORMAT JSON`
             // Rows that are every group of the range add up to the aggregate, so one request does.
             const [rowData, separate] = await Promise.all([
                 query.include.rows
-                    ? request(rowsStatement(dataset, query, where, limit), true)
+                    ? request(rowsStatement(dataset, query, where, limit, capped), true)
                     : undefined,
                 query.include.aggregate && (!query.include.rows || query.limit !== undefined)
                     ? request(aggregateStatement, false)
                     : undefined,
             ])
             // The Provider's row cap, not a caller's limit, means rows are missing.
-            const truncated =
-                rowData !== undefined && limit === maximumRows && rowData.length > limit
+            const truncated = rowData !== undefined && capped && rowData.length > limit
             const rows = truncated ? rowData.slice(0, limit) : rowData
             let aggregateData = separate
             if (query.include.aggregate && aggregateData === undefined) {
@@ -191,9 +191,10 @@ const rowsStatement = (
     query: NormalizedMetricQuery,
     where: string,
     limit: number,
+    capped: boolean,
 ): string => {
     // One row past the cap shows whether the cap cut rows off.
-    const fetched = limit === maximumRows ? limit + 1 : limit
+    const fetched = capped ? limit + 1 : limit
     const order = orderClause(query)
     if (query.grain === undefined) {
         const grouped = query.dimensions.includes('name')
