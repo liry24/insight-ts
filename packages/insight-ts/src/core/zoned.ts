@@ -48,13 +48,14 @@ const formatter = (timeZone: string): ZoneFormatter => {
     return value
 }
 
-const utcAliases = /^(?:etc\/)?(?:utc|uct|gmt|universal|zulu|greenwich)(?:[+-]?0)?$/i
+const utcAliases = /^(?:(?:etc\/)?(?:utc|uct|gmt|universal|zulu|greenwich)(?:[+-]?0)?|[+-]00:00)$/i
 
 /**
  * The canonical name of an IANA time zone, or `undefined` when the runtime does not know it. Every
  * name of Coordinated Universal Time, such as `Etc/UTC` or `utc`, becomes `UTC`.
  */
 export const normalizeTimeZone = (timeZone: string): string | undefined => {
+    if (typeof timeZone !== 'string' || timeZone.length === 0) return undefined
     if (timeZone === 'UTC') return 'UTC'
     let zone: string
     try {

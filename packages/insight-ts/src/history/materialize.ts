@@ -325,6 +325,7 @@ const grow = <T extends Float64Array | Uint8Array | Uint32Array>(from: T, to: T)
 
 /** Group numbers in key order, only the first `limit` of them. A small limit uses a heap. */
 const firstByKey = (keys: readonly string[], limit: number | undefined): number[] => {
+    if (limit !== undefined && limit <= 0) return []
     const byKey = (left: number, right: number) => compareStrings(keys[left]!, keys[right]!)
     if (limit === undefined || limit >= keys.length / 4) {
         const order = keys.map((_, index) => index).toSorted(byKey)
