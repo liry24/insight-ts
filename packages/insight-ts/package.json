@@ -72,7 +72,8 @@
         "prepack": "bun run build",
         "test": "vitest run",
         "test:live": "INSIGHT_LIVE=1 vitest run live",
-        "typecheck": "tsc -p tsconfig.src.json --noEmit && tsc --noEmit && tsc -p tsconfig.dist.json --noEmit"
+        "typecheck": "tsc -p tsconfig.src.json --noEmit && tsc --noEmit",
+        "typecheck:dist": "tsc -p tsconfig.dist.json --noEmit"
     },
     "dependencies": {
         "nostics": "^1.4.0"
