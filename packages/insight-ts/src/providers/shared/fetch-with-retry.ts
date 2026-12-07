@@ -109,7 +109,7 @@ const retryDelay = (
     if (retryAfter) {
         let delay: number | undefined
         if (/^\d+$/.test(retryAfter)) delay = Number(retryAfter) * 1000
-        else {
+        else if (/\bGMT$/i.test(retryAfter)) {
             const timestamp = Date.parse(retryAfter)
             if (Number.isFinite(timestamp)) delay = Math.max(0, timestamp - wallClock(options))
         }

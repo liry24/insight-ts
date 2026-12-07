@@ -490,12 +490,12 @@ const rollup = (
 const timeFieldFor = (grain: Grain): string =>
     grain === 'minute' ? 'datetimeMinute' : grain === 'hour' ? 'datetimeHour' : 'date'
 
-const filterSuffixes: Partial<Record<string, string>> = {
-    eq: '',
-    in: '_in',
-    ne: '_neq',
-    notIn: '_notin',
-}
+const filterSuffixes: ReadonlyMap<string, string> = /*#__PURE__*/ new Map([
+    ['eq', ''],
+    ['in', '_in'],
+    ['ne', '_neq'],
+    ['notIn', '_notin'],
+])
 
 const compileFilter = (filter: CanonicalWhere | undefined): Record<string, unknown> | undefined => {
     if (filter === undefined) return undefined
@@ -507,7 +507,7 @@ const compileFilter = (filter: CanonicalWhere | undefined): Record<string, unkno
     if ('filter' in filter) {
         throw unsupported('Cloudflare Web Analytics does not support NOT filters')
     }
-    const suffix = filterSuffixes[filter.operator]
+    const suffix = filterSuffixes.get(filter.operator)
     const field = dimensionFields.get(filter.field)
     if (field === undefined || suffix === undefined) {
         throw unsupported(

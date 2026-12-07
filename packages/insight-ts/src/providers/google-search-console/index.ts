@@ -436,6 +436,7 @@ const send = async (
     signal: AbortSignal,
 ): Promise<unknown> => {
     for (let attempt = 0; ; attempt += 1) {
+        signal.throwIfAborted()
         // oxlint-disable-next-line no-await-in-loop
         const token = await accessToken()
         // oxlint-disable-next-line no-await-in-loop
