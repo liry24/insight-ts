@@ -85,10 +85,11 @@ export const relayEvents = async (
     } catch (error) {
         const failures: readonly unknown[] =
             error instanceof AggregateError ? error.errors : [error]
+        if (failures.length > 0 && failures.every(isInvalidEvent)) {
+            return new Response('Invalid event batch', { status: 400 })
+        }
         report(options.onError, error)
-        return failures.every(isInvalidEvent)
-            ? new Response('Invalid event batch', { status: 400 })
-            : new Response('Event delivery failed', { status: 503 })
+        return new Response('Event delivery failed', { status: 503 })
     }
     return new Response(null, { status: 204 })
 }
@@ -171,6 +172,7 @@ const parseBatch = (body: string): { name: string; properties: unknown }[] => {
             throw invalidEvent('Invalid event')
         }
         for (const key in event) {
+            if (!Object.hasOwn(event, key)) continue
             if (key !== 'name' && key !== 'properties') throw invalidEvent('Invalid event')
         }
         return { name: event.name, properties: event.properties }
