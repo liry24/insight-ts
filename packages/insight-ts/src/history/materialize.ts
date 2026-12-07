@@ -204,7 +204,9 @@ export const materializerFor = (adapter: PluginAdapter, grain: HistoryGrain): Ma
                         lastBucket =
                             queryGrain === undefined
                                 ? undefined
-                                : queryGrain === grain && isNormalizedUtcIso(raw)
+                                : queryGrain === grain &&
+                                    isNormalizedUtcIso(raw) &&
+                                    isZonedBoundary(time, grain, timezone)
                                   ? raw
                                   : new Date(floorGrain(time, queryGrain, timezone)).toISOString()
                     }
@@ -283,7 +285,10 @@ export const materializerFor = (adapter: PluginAdapter, grain: HistoryGrain): Ma
             for (const row of rows) {
                 const { time } = row
                 if (time === undefined) throw historyCorrupt('captured Metric rows without time')
-                if (until !== undefined && Date.parse(time) >= until) continue
+                const parsed = parseTimestamp(time)
+                if (parsed === undefined)
+                    throw historyCorrupt('captured Metric rows with invalid time')
+                if (until !== undefined && parsed >= until) continue
                 // Columns: time, then each dimension, then each stored Metric.
                 const values: unknown[] = [time]
                 const rowDimensions = row.dimensions
@@ -295,9 +300,8 @@ export const materializerFor = (adapter: PluginAdapter, grain: HistoryGrain): Ma
                     )
                 }
                 for (const metric of stored) {
-                    values.push(
-                        Object.hasOwn(row.metrics, metric) ? (row.metrics[metric] ?? null) : null,
-                    )
+                    const value = Object.hasOwn(row.metrics, metric) ? row.metrics[metric] : null
+                    values.push(typeof value === 'number' && Number.isFinite(value) ? value : null)
                 }
                 payload.push(values)
             }
