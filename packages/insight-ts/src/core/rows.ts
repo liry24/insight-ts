@@ -45,12 +45,14 @@ const byTime = (left: MetricRow, right: MetricRow): number =>
  * Order complete rows in memory. Nulls sort last in either direction, and time breaks ties so the
  * order is deterministic.
  */
-export const sortRows = (rows: readonly MetricRow[], order: readonly MetricOrder[]): MetricRow[] => {
-    const sorted = [...rows]
+export const sortRows = (
+    rows: readonly MetricRow[],
+    order: readonly MetricOrder[],
+): MetricRow[] => {
     if (order.length === 1) {
         const read = reader(order[0]!.field, rows)
         const ascending = order[0]!.direction === 'asc'
-        return sorted.sort(
+        return rows.toSorted(
             (left, right) =>
                 compareValues(read(left), read(right), ascending) || byTime(left, right),
         )
@@ -59,7 +61,7 @@ export const sortRows = (rows: readonly MetricRow[], order: readonly MetricOrder
         ascending: direction === 'asc',
         read: reader(field, rows),
     }))
-    return sorted.sort((left, right) => {
+    return rows.toSorted((left, right) => {
         for (const { ascending, read } of readers) {
             const result = compareValues(read(left), read(right), ascending)
             if (result !== 0) return result

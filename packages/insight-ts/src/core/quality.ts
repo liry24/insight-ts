@@ -48,7 +48,8 @@ export const mergeQuality = (
         }
         const rate = quality.sampleRate
         if (typeof rate === 'number' && Number.isFinite(rate) && rate >= 0 && rate <= 1) {
-            merged.sampleRate = merged.sampleRate === undefined ? rate : Math.min(merged.sampleRate, rate)
+            merged.sampleRate =
+                merged.sampleRate === undefined ? rate : Math.min(merged.sampleRate, rate)
             empty = false
         }
         if (quality.source) {

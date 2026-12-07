@@ -285,13 +285,16 @@ describe('Google Search Console adapter', () => {
 
     it('forwards AbortSignal and restricts operators by field', async () => {
         const controller = new AbortController()
+        let received: AbortSignal | null | undefined
         const fetcher = vi.fn<Fetch>(async (_input, init) => {
-            expect(init?.signal).toBe(controller.signal)
+            received = init?.signal
+            expect(received?.aborted).toBe(false)
             expect(requestBody(init?.body)).toMatchObject({ dimensions: [], rowLimit: 1 })
             return Response.json({ rows: [{ clicks: 2, ctr: 0.5, impressions: 4, position: 3 }] })
         })
         const provider = googleSearchConsole({
             auth: { getAccessToken: async () => 'token' },
+            dataState: 'all',
             fetch: fetcher,
             property: 'sc-domain:example.com',
         })
@@ -299,6 +302,8 @@ describe('Google Search Console adapter', () => {
             ...context,
             signal: controller.signal,
         })
+        controller.abort()
+        expect(received?.aborted).toBe(true)
         expect(result.data).toEqual({ aggregate: { clicks: 2 } })
         expect(result.quality?.partial).toBeUndefined()
         expect(result.quality?.warnings).not.toContainEqual(
@@ -353,6 +358,198 @@ describe('Google Search Console adapter', () => {
         const limited = await source.execute(normalized({ ...rows, limit: 1 }), context)
         expect(requestBody(fetcher.mock.calls[0]?.[1]?.body)).toMatchObject({ rowLimit: 1 })
         expect(limited.quality?.warnings).not.toContainEqual(
+            expect.objectContaining({ code: 'INSIGHT_W6002' }),
+        )
+    })
+
+    it('asks for a fresh token once after a 401 and rejects unsafe tokens', async () => {
+        const tokens = ['expired', 'fresh', 'still-expired']
+        const getAccessToken = vi.fn<() => Promise<string>>(async () => tokens.shift() ?? 'none')
+        const authorizations: unknown[] = []
+        const fetcher = vi.fn<Fetch>(async (_input, init) => {
+            const headers = new Headers(init?.headers)
+            authorizations.push(headers.get('authorization'))
+            return headers.get('authorization') === 'Bearer fresh'
+                ? Response.json({ rows: [{ clicks: 1, ctr: 1, impressions: 1, position: 1 }] })
+                : Response.json(
+                      { error: { code: 401, message: 'Invalid Credentials' } },
+                      { status: 401 },
+                  )
+        })
+        const source = googleSearchConsole({
+            auth: { getAccessToken },
+            dataState: 'all',
+            fetch: fetcher,
+            property: 'sc-domain:example.com',
+        }).adapters.searchAnalytics
+
+        const result = await source.execute(normalized({}), context)
+        expect(result.data).toEqual({ aggregate: { clicks: 1 } })
+        expect(authorizations).toEqual(['Bearer expired', 'Bearer fresh'])
+
+        tokens.push('still-expired')
+        await expect(source.execute(normalized({}), context)).rejects.toMatchObject({
+            code: 'INSIGHT_P5001',
+            status: 401,
+        })
+        expect(getAccessToken).toHaveBeenCalledTimes(4)
+
+        fetcher.mockClear()
+        const unsafe = googleSearchConsole({
+            auth: { getAccessToken: () => 'secret\r\nx-injected: 1' },
+            fetch: fetcher,
+            property: 'sc-domain:example.com',
+        }).adapters.searchAnalytics
+        const error: unknown = await unsafe
+            .execute(normalized({}), context)
+            .catch((caught: unknown) => caught)
+        expect(error).toMatchObject({ code: 'INSIGHT_C1002' })
+        expect(String(error)).not.toContain('secret')
+        expect(fetcher).not.toHaveBeenCalled()
+    })
+
+    it('warns that final data lags and drops metadata past the range', async () => {
+        const fetcher = vi.fn<Fetch>(async () =>
+            Response.json({
+                metadata: { first_incomplete_date: '2026-08-02' },
+                rows: [{ clicks: 2, ctr: 0.5, impressions: 4, position: 3 }],
+            }),
+        )
+        const source = (dataState?: 'all') =>
+            googleSearchConsole({
+                auth: { getAccessToken: () => 'token' },
+                ...(dataState ? { dataState } : {}),
+                fetch: fetcher,
+                property: 'sc-domain:example.com',
+            }).adapters.searchAnalytics
+
+        // The range ends before the first incomplete day, so it is complete.
+        const all = await source('all').execute(normalized({}), context)
+        expect(all.meta?.freshness).toBeUndefined()
+        expect(all.quality?.partial).toBeUndefined()
+
+        // Final data for the last three days is not published yet.
+        const final = await source().execute(normalized({}), context)
+        expect(final.meta?.freshness).toEqual({ provisionalFrom: '2026-07-30T07:00:00.000Z' })
+        expect(final.quality).toMatchObject({
+            partial: true,
+            warnings: expect.arrayContaining([expect.objectContaining({ code: 'INSIGHT_W6003' })]),
+        })
+        const settled = await source().execute(normalized({}), {
+            ...context,
+            now: () => new Date('2026-08-10T00:00:00.000Z'),
+        })
+        expect(settled.quality?.partial).toBeUndefined()
+    })
+
+    it('keeps widened days, filters countries without one, and nulls rates without impressions', async () => {
+        const bodies: Record<string, unknown>[] = []
+        const fetcher = vi.fn<Fetch>(async (_input, init) => {
+            const body = requestBody(init?.body)
+            bodies.push(body)
+            return Response.json({
+                rows:
+                    Array.isArray(body.dimensions) && body.dimensions.length > 0
+                        ? [{ clicks: 0, ctr: 0, impressions: 0, keys: ['2026-08-01'], position: 0 }]
+                        : [{ clicks: 3, ctr: 0.5, impressions: 6, position: 2 }],
+            })
+        })
+        const insight = createInsight({
+            now,
+            providers: [
+                googleSearchConsole({
+                    auth: { getAccessToken: () => 'token' },
+                    dataState: 'all',
+                    fetch: fetcher,
+                    property: 'sc-domain:example.com',
+                }),
+            ],
+        })
+
+        // The range starts mid-day, so the first Pacific day is widened rather than dropped.
+        const daily = await insight.query({
+            include: { rows: true },
+            select: { averagePosition: true, ctr: true },
+            time: { from: '2026-08-01T12:00:00.000Z', grain: 'day', to: range.to },
+            where: { country: { isNull: true } },
+        })
+        expect(daily.rows).toEqual([
+            {
+                metrics: { averagePosition: null, ctr: null },
+                time: '2026-08-01T07:00:00.000Z',
+            },
+        ])
+        expect(daily.meta.quality?.warnings).toContainEqual(
+            expect.objectContaining({ code: 'INSIGHT_W6006' }),
+        )
+        expect(bodies[0]?.dimensionFilterGroups).toEqual([
+            {
+                filters: [{ dimension: 'country', expression: 'zzz', operator: 'equals' }],
+                groupType: 'and',
+            },
+        ])
+
+        // Without dimensions or a grain, one request answers the aggregate and the row.
+        bodies.length = 0
+        const total = await insight.query({
+            include: { aggregate: true, rows: true },
+            select: { clicks: true },
+            time: range,
+            where: { country: { isNotNull: true } },
+        })
+        expect(total.aggregate).toEqual({ clicks: 3 })
+        expect(total.rows).toEqual([{ metrics: { clicks: 3 } }])
+        expect(bodies).toEqual([
+            expect.objectContaining({
+                dimensionFilterGroups: [
+                    {
+                        filters: [
+                            { dimension: 'country', expression: 'zzz', operator: 'notEquals' },
+                        ],
+                        groupType: 'and',
+                    },
+                ],
+                rowLimit: 1,
+            }),
+        ])
+    })
+
+    it('reads further pages two at a time and cancels the ones past a short page', async () => {
+        let cancelled: AbortSignal | null | undefined
+        const fetcher = vi.fn<Fetch>(async (_input, init) => {
+            const { rowLimit, startRow } = requestBody(init?.body)
+            if (startRow === 0) {
+                return Response.json({
+                    rows: Array.from({ length: Number(rowLimit) }, (_, index) =>
+                        row([`q${index}`], 1),
+                    ),
+                })
+            }
+            if (startRow === 25_000) return Response.json({ rows: [row(['last'], 1)] })
+            cancelled = init?.signal
+            return new Promise<Response>((_resolve, reject) => {
+                init?.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+            })
+        })
+        const source = googleSearchConsole({
+            advanced: { maxRows: 100_000 },
+            auth: { getAccessToken: () => 'token' },
+            dataState: 'all',
+            fetch: fetcher,
+            property: 'sc-domain:example.com',
+        }).adapters.searchAnalytics
+
+        const result = await source.execute(
+            normalized({ dimensions: ['query'], include: { aggregate: false, rows: true } }),
+            context,
+        )
+
+        expect(result.data.rows).toHaveLength(25_001)
+        expect(fetcher.mock.calls.map(([, init]) => requestBody(init?.body).startRow)).toEqual([
+            0, 25_000, 50_000,
+        ])
+        expect(cancelled?.aborted).toBe(true)
+        expect(result.quality?.warnings).not.toContainEqual(
             expect.objectContaining({ code: 'INSIGHT_W6002' }),
         )
     })

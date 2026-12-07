@@ -77,7 +77,11 @@ interface Execution {
 }
 
 /** A dedupe key: names are length-prefixed and only `where` is serialized. */
-const executionKey = (adapter: ScheduledAdapter, query: NormalizedMetricQuery, mode: QuerySource) => {
+const executionKey = (
+    adapter: ScheduledAdapter,
+    query: NormalizedMetricQuery,
+    mode: QuerySource,
+) => {
     const { include, time } = query
     let key = `${adapter.scope}\0${adapter.id}\0${mode}\0${include.aggregate ? 1 : 0}${include.rows ? 1 : 0}\0${query.limit ?? ''}\0${part(query.grain ?? '')}${part(query.timezone)}${part(time.from)}${part(time.to)}`
     for (const metric of query.metrics) key += part(metric)
@@ -118,6 +122,7 @@ const notify = <T>(hooks: readonly ((event: T) => void)[], event: T): void => {
             hooks[index]!(event)
         } catch (error) {
             if (typeof globalThis.reportError === 'function') globalThis.reportError(error)
+            // oxlint-disable-next-line no-console -- the last resort where reportError is missing
             else console.error(error)
         }
     }
@@ -261,12 +266,21 @@ export const createInsight = <const TOptions extends CreateInsightOptions>(
                     ? output
                     : checkedResult(definition, query, output, adapter.provider)
             } catch (error) {
-                if (info) notify(hooks.afterAdapter, { error, execution: info, requests: execution.count })
+                if (info)
+                    notify(hooks.afterAdapter, {
+                        error,
+                        execution: info,
+                        requests: execution.count,
+                    })
                 finish(execution, { reason: error })
                 return
             }
             if (info) {
-                notify(hooks.afterAdapter, { execution: info, requests: execution.count, result: value })
+                notify(hooks.afterAdapter, {
+                    execution: info,
+                    requests: execution.count,
+                    result: value,
+                })
             }
             finish(execution, { value })
         } finally {

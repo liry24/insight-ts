@@ -109,9 +109,8 @@ export const validateConfig = (options: CreateInsightOptions): ConfigValidation 
 }
 
 /** Every adapter of every Scope, in configuration order. */
-export const flattenAdapters = (
-    scopes: ReadonlyMap<string, RuntimeScope>,
-): ScheduledAdapter[] => [...scopes.values()].flatMap((scope) => scope.adapters)
+export const flattenAdapters = (scopes: ReadonlyMap<string, RuntimeScope>): ScheduledAdapter[] =>
+    [...scopes.values()].flatMap((scope) => scope.adapters)
 
 export const validation = (diagnostics: readonly InsightError[]): ConfigValidation =>
     diagnostics.length === 0 ? { ok: true } : { diagnostics, ok: false }
@@ -165,7 +164,8 @@ export const setupPlugins = (
                     execute: context.execute,
                     now: context.now,
                     serve(adapter: PluginAdapter, resolve: QueryResolver) {
-                        if (!open) throw invalidConfiguration('serve is available only during setup')
+                        if (!open)
+                            throw invalidConfiguration('serve is available only during setup')
                         const scheduled = context.lookup.get(adapter)
                         if (!scheduled || typeof resolve !== 'function') {
                             throw invalidConfiguration(

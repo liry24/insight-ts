@@ -131,8 +131,7 @@ export type DimensionValueOf<TDefinition> =
  * selects nothing, as at runtime.
  */
 type SelectedKeys<T> = T extends object
-    ? { [K in keyof T]-?: [Exclude<T[K], undefined>] extends [never] ? never : K }[keyof T] &
-          string
+    ? { [K in keyof T]-?: [Exclude<T[K], undefined>] extends [never] ? never : K }[keyof T] & string
     : never
 
 /** The keys of a `{ key: true }` map that are always selected: required and never `undefined`. */
@@ -359,11 +358,12 @@ type CertainParts<TQuery> = [KeysOf<TQuery, 'include'>] extends [never]
     : CertainKeysOf<TQuery, 'include'>
 
 /** A result part: required when certain, optional when the query may omit it. */
-type Part<TName extends string, TQuery, TValue> = TName extends CertainParts<TQuery>
-    ? TValue
-    : TName extends IncludedParts<TQuery>
-      ? Partial<TValue>
-      : {}
+type Part<TName extends string, TQuery, TValue> =
+    TName extends CertainParts<TQuery>
+        ? TValue
+        : TName extends IncludedParts<TQuery>
+          ? Partial<TValue>
+          : {}
 
 /** Selected Metrics, required when always selected and optional when maybe selected. */
 type MetricValuesOf<TMetrics, TQuery> = {
@@ -371,23 +371,26 @@ type MetricValuesOf<TMetrics, TQuery> = {
         | number
         | null
 } & {
-    readonly [K in keyof Pick<
-        TMetrics,
-        Exclude<KeysOf<TQuery, 'select'>, CertainKeysOf<TQuery, 'select'>> & keyof TMetrics
-    >]?: number | null
+    readonly [
+        K in keyof Pick<
+            TMetrics,
+            Exclude<KeysOf<TQuery, 'select'>, CertainKeysOf<TQuery, 'select'>> & keyof TMetrics
+        >
+    ]?: number | null
 }
 
 /** Grouped dimensions, required when always grouped and optional when maybe grouped. */
 type DimensionValuesOf<TDimensions, TQuery> = {
-    readonly [K in keyof Pick<
-        TDimensions,
-        CertainKeysOf<TQuery, 'groupBy'> & keyof TDimensions
-    >]: DimensionValueOf<TDimensions[K]>
+    readonly [
+        K in keyof Pick<TDimensions, CertainKeysOf<TQuery, 'groupBy'> & keyof TDimensions>
+    ]: DimensionValueOf<TDimensions[K]>
 } & {
-    readonly [K in keyof Pick<
-        TDimensions,
-        Exclude<KeysOf<TQuery, 'groupBy'>, CertainKeysOf<TQuery, 'groupBy'>> & keyof TDimensions
-    >]?: DimensionValueOf<TDimensions[K]>
+    readonly [
+        K in keyof Pick<
+            TDimensions,
+            Exclude<KeysOf<TQuery, 'groupBy'>, CertainKeysOf<TQuery, 'groupBy'>> & keyof TDimensions
+        >
+    ]?: DimensionValueOf<TDimensions[K]>
 }
 
 type RowOf<TAdapter, TQuery> = Prettify<
@@ -743,4 +746,3 @@ type PluginControllers<TOptions> = TOptions extends {
  */
 export type InsightClient<TOptions extends CreateInsightOptions> =
     ClientForConfiguration<TOptions> & PluginControllers<TOptions> & InsightClientMethods
-

@@ -409,7 +409,10 @@ class History {
             const open = partitions.filter((partition) => {
                 if (Math.min(partition.end, stableLimit) <= partition.start) return false
                 const end = iso(partition.end)
-                if (manifest.stored[partition.id] !== end || manifest.partitions[partition.id] !== end) {
+                if (
+                    manifest.stored[partition.id] !== end ||
+                    manifest.partitions[partition.id] !== end
+                ) {
                     return true
                 }
                 skipped += 1
@@ -653,13 +656,15 @@ const settleAll = async <T, R>(
     items: readonly T[],
     task: (item: T) => Promise<R>,
 ): Promise<PromiseSettledResult<R>[]> => {
-    const results = new Array<PromiseSettledResult<R>>(items.length)
+    const results: PromiseSettledResult<R>[] = []
     let next = 0
     const work = async () => {
         while (next < items.length) {
             const index = next
             next += 1
             try {
+                // Each worker runs its items one after another; the workers run concurrently.
+                // oxlint-disable-next-line no-await-in-loop
                 results[index] = { status: 'fulfilled', value: await task(items[index]!) }
             } catch (reason) {
                 results[index] = { reason, status: 'rejected' }

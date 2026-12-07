@@ -190,8 +190,10 @@ describe('Cloudflare adapters', () => {
 
     it('forwards AbortSignal and does not expose activeUsers', async () => {
         const controller = new AbortController()
+        let received: AbortSignal | null | undefined
         const fetcher = vi.fn<Fetch>(async (_input, init) => {
-            expect(init?.signal).toBe(controller.signal)
+            received = init?.signal
+            expect(received?.aborted).toBe(false)
             const body = requestBody(init?.body)
             expect(body.query).toContain('aggregate: rumPageloadEventsAdaptiveGroups')
             expect(body.query).not.toContain('rows: rumPageloadEventsAdaptiveGroups')
@@ -207,6 +209,9 @@ describe('Cloudflare adapters', () => {
             ...context(provider.id, 'webAnalytics'),
             signal: controller.signal,
         })
+        // Each attempt combines the caller's signal with its own timeout.
+        controller.abort()
+        expect(received?.aborted).toBe(true)
         const client = createInsight({ now, providers: [provider] })
         await expect(
             client.query({
@@ -254,7 +259,7 @@ describe('Cloudflare adapters', () => {
     it('coalesces concurrent Web Analytics calls and demultiplexes their quality', async () => {
         const fetcher = vi.fn<Fetch>(async (_input, init) => {
             const body = requestBody(init?.body)
-            expect(body.query).toContain('q0Aggregate: rumPageloadEventsAdaptiveGroups')
+            expect(body.query).toContain('q0Rows: rumPageloadEventsAdaptiveGroups')
             expect(body.query).toContain('q1Rows: rumPageloadEventsAdaptiveGroups')
             expect(body.variables).toMatchObject({
                 accountTag: 'account',
@@ -263,7 +268,13 @@ describe('Cloudflare adapters', () => {
                 q1Limit: 10_000,
             })
             return graphql({
-                q0Aggregate: [{ avg: { sampleInterval: 2 }, sum: { visits: 40 } }],
+                q0Rows: [
+                    {
+                        avg: { sampleInterval: 2 },
+                        count: 5,
+                        dimensions: { path: '/docs', time: '2026-08-01T00:00:00Z' },
+                    },
+                ],
                 q1Rows: [
                     {
                         avg: { sampleInterval: 4 },
@@ -274,8 +285,42 @@ describe('Cloudflare adapters', () => {
             })
         })
         const insight = webAnalytics(fetcher)
+        const rows = { include: { rows: true }, select: { pageViews: true }, time } as const
 
-        const [overview, countries] = await Promise.all([
+        const [paths, countries] = await Promise.all([
+            insight.query({ ...rows, groupBy: { path: true } }),
+            insight.query({ ...rows, groupBy: { country: true } }),
+        ])
+
+        expect(fetcher).toHaveBeenCalledOnce()
+        expect(paths.rows).toEqual([
+            {
+                dimensions: { path: '/docs' },
+                metrics: { pageViews: 5 },
+                time: '2026-08-01T00:00:00.000Z',
+            },
+        ])
+        expect(paths.meta.quality?.sampleRate).toBe(0.5)
+        expect(countries.rows).toEqual([
+            {
+                dimensions: { country: 'JP' },
+                metrics: { pageViews: 7 },
+                time: '2026-08-01T00:00:00.000Z',
+            },
+        ])
+        expect(countries.meta.quality?.sampleRate).toBe(0.25)
+    })
+
+    it('keeps aggregate-only Web Analytics calls apart from large row reads', async () => {
+        const fetcher = vi.fn<Fetch>(async () =>
+            graphql({
+                aggregate: [{ avg: { sampleInterval: 1 }, count: 3, sum: { visits: 2 } }],
+                rows: [],
+            }),
+        )
+        const insight = webAnalytics(fetcher)
+
+        const [overview] = await Promise.all([
             insight.query({ select: { visits: true }, time: range }),
             insight.query({
                 groupBy: { country: true },
@@ -285,17 +330,8 @@ describe('Cloudflare adapters', () => {
             }),
         ])
 
-        expect(fetcher).toHaveBeenCalledOnce()
-        expect(overview.aggregate).toEqual({ visits: 40 })
-        expect(overview.meta.quality?.sampleRate).toBe(0.5)
-        expect(countries.rows).toEqual([
-            {
-                dimensions: { country: 'JP' },
-                metrics: { pageViews: 7 },
-                time: '2026-08-01T00:00:00.000Z',
-            },
-        ])
-        expect(countries.meta.quality?.sampleRate).toBe(0.25)
+        expect(overview.aggregate).toEqual({ visits: 2 })
+        expect(fetcher).toHaveBeenCalledTimes(2)
     })
 
     it('attributes a Web Analytics alias failure to only its logical call', async () => {
@@ -564,7 +600,7 @@ describe('Cloudflare adapters', () => {
             fetch: fetcher,
         }).adapters.workersMetrics
         const cases = [
-            ['minute', '2026-08-02T00:00:00.000Z', 1440],
+            ['minute', '2026-08-01T06:00:00.000Z', 360],
             ['hour', '2026-08-02T00:00:00.000Z', 24],
             ['day', '2026-08-02T00:00:00.000Z', 1],
             ['week', '2026-08-15T00:00:00.000Z', 2],
@@ -604,6 +640,18 @@ describe('Cloudflare adapters', () => {
             chartType: 'aggregate',
             ignoreSeries: true,
         })
+        // A day of minutes is more buckets than one telemetry query returns.
+        await expect(
+            source.execute(
+                normalized({
+                    grain: 'minute',
+                    include: { aggregate: false, rows: true },
+                    metrics: ['workerInvocations'],
+                }),
+                workers,
+            ),
+        ).rejects.toMatchObject({ code: 'INSIGHT_Q2004' })
+        expect(fetcher).toHaveBeenCalledTimes(cases.length + 1)
     })
 
     it('keeps Analytics Engine aggregate independent from limited time rows', async () => {
@@ -670,8 +718,9 @@ describe('Cloudflare adapters', () => {
         await insight.query({ ...names, limit: 5, orderBy: { name: 'asc' } })
 
         expect(top.rows).toEqual([{ dimensions: { name: 'deploy' }, metrics: { events: 4 } }])
+        // One row past the Provider cap shows whether the cap cut rows off.
         expect(statements).toEqual([
-            expect.stringContaining('GROUP BY blob1 ORDER BY events DESC LIMIT 10000'),
+            expect.stringContaining('GROUP BY blob1 ORDER BY events DESC LIMIT 10001'),
             expect.stringContaining('GROUP BY blob1 ORDER BY name ASC LIMIT 5'),
         ])
         await expect(
@@ -682,7 +731,7 @@ describe('Cloudflare adapters', () => {
 
     it('translates the Analytics Engine name equality filter before SQL execution', async () => {
         const fetcher = vi.fn<Fetch>(async (_input, init) => {
-            expect(init?.body).toContain("blob1 = 'deploy\\'s'")
+            expect(init?.body).toContain("blob1 = 'deploy''s'")
             return Response.json({ data: [{ events: 2, sampleInterval: 1 }] })
         })
         const provider = cloudflareAnalyticsEngine({
@@ -787,12 +836,16 @@ describe('Cloudflare adapters', () => {
             ],
         })
 
+        const empty = await insight.query({ select: { events: true }, time: range })
+        expect(empty.aggregate).toEqual({ events: 0 })
         const result = await insight.query({
             select: { events: true },
             time: { ...range, grain: 'day' },
         })
-        expect(result.aggregate).toEqual({ events: 0 })
+        // Every bucket of the range adds up to the aggregate, so one statement serves both.
+        expect(result.aggregate).toEqual({ events: 3 })
         expect(result.rows).toEqual([{ metrics: { events: 3 }, time: '2026-08-01T00:00:00.000Z' }])
+        expect(fetcher).toHaveBeenCalledTimes(2)
 
         fetcher.mockClear()
         await expect(

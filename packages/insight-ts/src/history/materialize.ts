@@ -154,7 +154,11 @@ export const materializerFor = (adapter: PluginAdapter, grain: HistoryGrain): Ma
             }
 
             const aggregate = query.include.aggregate
-                ? { count: 0, has: new Uint8Array(storedCount), sums: new Float64Array(storedCount) }
+                ? {
+                      count: 0,
+                      has: new Uint8Array(storedCount),
+                      sums: new Float64Array(storedCount),
+                  }
                 : undefined
 
             // Groups live in flat arrays indexed by group number; the map only finds the number.
@@ -170,7 +174,7 @@ export const materializerFor = (adapter: PluginAdapter, grain: HistoryGrain): Ma
             let counts = new Uint32Array(capacity)
             let sums = new Float64Array(capacity * storedCount)
             let has = new Uint8Array(capacity * storedCount)
-            const scratch = new Array<DimensionValue>(dimensionCount)
+            const scratch: DimensionValue[] = []
 
             let provisional = Number.POSITIVE_INFINITY
             let lastRaw: unknown
@@ -241,12 +245,12 @@ export const materializerFor = (adapter: PluginAdapter, grain: HistoryGrain): Ma
             }
 
             const data: { aggregate?: MetricValues; rows?: MetricRow[] } = {}
-            if (aggregate) data.aggregate = values(aggregate.sums, aggregate.has, 0, aggregate.count)
+            if (aggregate)
+                data.aggregate = values(aggregate.sums, aggregate.has, 0, aggregate.count)
             if (grouped) {
                 const order = firstByKey(keys, query.limit)
-                const rows = new Array<MetricRow>(order.length)
-                for (let index = 0; index < order.length; index += 1) {
-                    const group = order[index]!
+                const rows: MetricRow[] = []
+                for (const group of order) {
                     const row: MetricRow = {
                         metrics: values(sums, has, group * storedCount, counts[group]!),
                     }
@@ -260,7 +264,7 @@ export const materializerFor = (adapter: PluginAdapter, grain: HistoryGrain): Ma
                     }
                     const time = times[group]
                     if (time !== undefined) row.time = time
-                    rows[index] = row
+                    rows.push(row)
                 }
                 data.rows = rows
             }
@@ -280,21 +284,20 @@ export const materializerFor = (adapter: PluginAdapter, grain: HistoryGrain): Ma
                 const { time } = row
                 if (time === undefined) throw historyCorrupt('captured Metric rows without time')
                 if (until !== undefined && Date.parse(time) >= until) continue
-                const values = new Array<unknown>(width)
-                values[0] = time
+                // Columns: time, then each dimension, then each stored Metric.
+                const values: unknown[] = [time]
                 const rowDimensions = row.dimensions
-                for (let index = 0; index < dimensions.length; index += 1) {
-                    const dimension = dimensions[index]!
-                    values[1 + index] =
+                for (const dimension of dimensions) {
+                    values.push(
                         rowDimensions && Object.hasOwn(rowDimensions, dimension)
                             ? (rowDimensions[dimension] ?? null)
-                            : null
+                            : null,
+                    )
                 }
-                for (let index = 0; index < storedCount; index += 1) {
-                    const metric = stored[index]!
-                    values[storedStart + index] = Object.hasOwn(row.metrics, metric)
-                        ? (row.metrics[metric] ?? null)
-                        : null
+                for (const metric of stored) {
+                    values.push(
+                        Object.hasOwn(row.metrics, metric) ? (row.metrics[metric] ?? null) : null,
+                    )
                 }
                 payload.push(values)
             }
@@ -320,7 +323,7 @@ const grow = <T extends Float64Array | Uint8Array | Uint32Array>(from: T, to: T)
 const firstByKey = (keys: readonly string[], limit: number | undefined): number[] => {
     const byKey = (left: number, right: number) => compareStrings(keys[left]!, keys[right]!)
     if (limit === undefined || limit >= keys.length / 4) {
-        const order = Array.from({ length: keys.length }, (_, index) => index).sort(byKey)
+        const order = keys.map((_, index) => index).toSorted(byKey)
         return limit === undefined ? order : order.slice(0, limit)
     }
     // A max-heap of the `limit` smallest keys seen so far.
@@ -355,5 +358,5 @@ const firstByKey = (keys: readonly string[], limit: number | undefined): number[
             }
         }
     }
-    return heap.sort(byKey)
+    return heap.toSorted(byKey)
 }

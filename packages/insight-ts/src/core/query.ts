@@ -1,11 +1,6 @@
 import { insightDiagnostics } from '../diagnostics/catalog.ts'
 import { compiledDimensionsOf, normalizeWhere } from './adapter.ts'
-import {
-    invalidQuery,
-    requireRecord,
-    unsupported,
-    unsupportedDimension,
-} from './errors.ts'
+import { invalidQuery, requireRecord, unsupported, unsupportedDimension } from './errors.ts'
 import type {
     AdapterExecutionResult,
     Grain,
@@ -118,9 +113,7 @@ export const planQuery = <TAdapter extends { readonly definition: MetricAdapterD
     const where = query.where === undefined ? undefined : normalizeWhere(query.where, dimensions)
     const source = sourceOf(query.source)
     const compare =
-        query.compare === undefined
-            ? undefined
-            : compareOf(query.compare, time, grain, timezone)
+        query.compare === undefined ? undefined : compareOf(query.compare, time, grain, timezone)
     const fillMissing = fillMissingOf(query, grain, groups)
     // Filling runs before ordering and the limit, so the adapter returns every row unordered.
     const filled = fillMissing !== undefined && include.rows
@@ -181,7 +174,8 @@ export const comparisonOf = (
         aggregate[metric] = base
         const change = value === null || base === null ? null : finiteOrNull(value - base)
         delta[metric] = change
-        rate[metric] = change === null || base === null || base <= 0 ? null : finiteOrNull(change / base)
+        rate[metric] =
+            change === null || base === null || base <= 0 ? null : finiteOrNull(change / base)
     }
     return { aggregate, delta, rate }
 }
@@ -238,7 +232,9 @@ const timeOf = (
     const input = requireRecord(value, 'time')
     for (const field of Object.keys(input)) {
         if (!timeFields.has(field)) {
-            throw invalidQuery(`Unknown time field "${field}"; time takes from, to, last, and grain`)
+            throw invalidQuery(
+                `Unknown time field "${field}"; time takes from, to, last, and grain`,
+            )
         }
     }
     const grain = input.grain

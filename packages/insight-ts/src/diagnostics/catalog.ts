@@ -2,7 +2,7 @@ import { defineDiagnostics, type Diagnostic } from 'nostics'
 
 import { docsOf, insightErrorTag, providerFixes, warningFixes } from './fixes.ts'
 
-export { diagnosticsDocsBase, docsOf, providerFixes, warningFixes } from './fixes.ts'
+export { diagnosticsDocsBase } from './fixes.ts'
 
 interface Message {
     readonly message: string

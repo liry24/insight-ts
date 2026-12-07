@@ -28,7 +28,8 @@ const describeAdapter = (adapter: ScheduledAdapter): AdapterDescription => {
         const { aggregation, description, sortable, unit } = metric
         const described: MetricDefinition = {}
         if (aggregation !== undefined) {
-            described.aggregation = typeof aggregation === 'string' ? aggregation : { ...aggregation }
+            described.aggregation =
+                typeof aggregation === 'string' ? aggregation : { ...aggregation }
         }
         if (description !== undefined) described.description = description
         if (sortable !== undefined) described.sortable = sortable
@@ -36,14 +37,18 @@ const describeAdapter = (adapter: ScheduledAdapter): AdapterDescription => {
         metrics[name] = described
     }
     const compiled = compiledDimensionsOf(definition)
-    const dimensions: Record<string, Required<Omit<DimensionDefinition, 'description'>> & DimensionDefinition> = {}
+    const dimensions: Record<
+        string,
+        Required<Omit<DimensionDefinition, 'description'>> & DimensionDefinition
+    > = {}
     for (const [name, input] of Object.entries(definition.dimensions)) {
         const { nullable, operators, type } = compiled[name]!
-        const dimension: Required<Omit<DimensionDefinition, 'description'>> & DimensionDefinition = {
-            nullable,
-            operators: [...operators],
-            type,
-        }
+        const dimension: Required<Omit<DimensionDefinition, 'description'>> & DimensionDefinition =
+            {
+                nullable,
+                operators: [...operators],
+                type,
+            }
         if (typeof input !== 'string' && input.description !== undefined) {
             dimension.description = input.description
         }

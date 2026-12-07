@@ -115,11 +115,10 @@ export const defineMetricAdapter = <
         options.history === false
             ? undefined
             : historyCapability(options.metrics, dimensions, options.history ?? {})
-    const execute = options.execute
     const adapter: MetricAdapterDefinition<TMetrics, TDimensions> = {
         dimensions,
         async execute(query, context) {
-            const output: MetricAdapterOutput | undefined = await execute(query, context)
+            const output: MetricAdapterOutput | undefined = await options.execute(query, context)
             if (!isRecord(output)) {
                 throw malformed(context.provider, 'Adapter output must be a plain object')
             }
@@ -322,7 +321,7 @@ export const normalizeWhere = (
 ): CanonicalWhere | undefined => {
     const where = requireRecord(input, 'where')
     const filters: CanonicalWhere[] = []
-    for (const field of Object.keys(where).sort(compareStrings)) {
+    for (const field of Object.keys(where).toSorted(compareStrings)) {
         const value = where[field]
         if (value === undefined) continue
         if (field === 'AND' || field === 'OR') {
@@ -368,7 +367,7 @@ const fieldFiltersInto = (
         return
     }
     let count = 0
-    for (const name of Object.keys(input).sort(compareStrings)) {
+    for (const name of Object.keys(input).toSorted(compareStrings)) {
         if (input[name] === undefined) continue
         if (!isWhereOperator(name) || !dimension.operators.has(name)) {
             throw invalidQuery(`where field "${field}" does not support operator "${name}"`)
@@ -410,8 +409,7 @@ const datePattern = /^(\d{4})-(\d{2})-(\d{2})$/
 const isCalendarDate = (value: string): boolean => {
     const match = datePattern.exec(value)
     return (
-        match !== null &&
-        isValidCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]))
+        match !== null && isValidCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]))
     )
 }
 
@@ -503,7 +501,7 @@ const metricData = (
         const input = output.rows ?? []
         if (!Array.isArray(input)) throw malformed(provider, 'Adapter rows must be an array')
         const count = query.limit === undefined ? input.length : Math.min(input.length, query.limit)
-        const rows = new Array<MetricRow>(count)
+        const rows: MetricRow[] = []
         const selected =
             query.dimensions.length === 0
                 ? undefined
@@ -519,7 +517,7 @@ const metricData = (
             const metrics = selectedValues(query.metrics, row.metrics, provider)
             const values = selected && rowDimensions(selected, row, provider)
             if (!grained) {
-                rows[index] = values ? { dimensions: values, metrics } : { metrics }
+                rows.push(values ? { dimensions: values, metrics } : { metrics })
                 continue
             }
             const raw = row.time
@@ -527,9 +525,11 @@ const metricData = (
                 lastTime = rowTime(raw, provider)
                 lastRawTime = raw
             }
-            rows[index] = values
-                ? { dimensions: values, metrics, time: lastTime }
-                : { metrics, time: lastTime }
+            rows.push(
+                values
+                    ? { dimensions: values, metrics, time: lastTime }
+                    : { metrics, time: lastTime },
+            )
         }
         data.rows = rows
     }
@@ -561,14 +561,16 @@ const rowDimensions = (
     for (let index = 0; index < selected.length; index += 1) {
         const [field, dimension] = selected[index]!
         const value: unknown = source && Object.hasOwn(source, field) ? source[field] : null
-        if (
-            value === null || value === undefined
-                ? !dimension.nullable
-                : !valueMatches(value, dimension.type)
-        ) {
-            throw malformed(provider, `Dimension "${field}" has an invalid row value`)
+        if (value === null || value === undefined) {
+            if (dimension.nullable) {
+                values[field] = null
+                continue
+            }
+        } else if (valueMatches(value, dimension.type)) {
+            values[field] = value
+            continue
         }
-        values[field] = (value ?? null) as DimensionValue
+        throw malformed(provider, `Dimension "${field}" has an invalid row value`)
     }
     return values
 }

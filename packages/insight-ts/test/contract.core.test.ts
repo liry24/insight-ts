@@ -604,9 +604,9 @@ describe('hooks', () => {
             await expect(observed.query(spent('acme'))).resolves.toMatchObject({
                 aggregate: { spent: 1 },
             })
-            await expect(
-                observed.query(spent('acme'), { throw: false }),
-            ).resolves.toMatchObject({ ok: true })
+            await expect(observed.query(spent('acme'), { throw: false })).resolves.toMatchObject({
+                ok: true,
+            })
             await expect(guarded.query(spent('acme'))).rejects.toBe(hookFailure)
         } finally {
             vi.unstubAllGlobals()

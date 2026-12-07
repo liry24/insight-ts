@@ -30,9 +30,7 @@ export interface OtelPluginOptions {
  * createInsight({ plugins: [otelPlugin({ tracer })], scopes })
  * ```
  */
-export const otelPlugin = (
-    options: OtelPluginOptions = {},
-): InsightPlugin<'opentelemetry', undefined> => ({
+export const otelPlugin = (options: OtelPluginOptions = {}): InsightPlugin<'opentelemetry'> => ({
     name: 'opentelemetry',
     setup() {
         const tracer =

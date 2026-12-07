@@ -38,7 +38,7 @@ describe('provider read retries', () => {
         expect(sleep).toHaveBeenCalledWith(2000)
     })
 
-    it('bounds excessive Retry-After delays', async () => {
+    it('returns the response instead of waiting out an excessive Retry-After', async () => {
         const fetcher = vi
             .fn<TestFetch>()
             .mockResolvedValueOnce(
@@ -47,9 +47,68 @@ describe('provider read retries', () => {
             .mockResolvedValueOnce(Response.json({ ok: true }))
         const sleep = vi.fn<(milliseconds: number) => Promise<void>>(async () => {})
 
-        await fetchWithRetry(fetcher, 'https://provider.test/read', undefined, { sleep })
+        const response = await fetchWithRetry(fetcher, 'https://provider.test/read', undefined, {
+            sleep,
+        })
 
-        expect(sleep).toHaveBeenCalledWith(30_000)
+        expect(response.status).toBe(429)
+        expect(fetcher).toHaveBeenCalledOnce()
+        expect(sleep).not.toHaveBeenCalled()
+    })
+
+    it('honors Retry-After seconds and HTTP dates within the bound', async () => {
+        const fetcher = vi
+            .fn<TestFetch>()
+            .mockResolvedValueOnce(
+                new Response(null, { headers: { 'retry-after': ' 2 ' }, status: 503 }),
+            )
+            .mockResolvedValueOnce(
+                new Response(null, {
+                    headers: { 'retry-after': 'Thu, 01 Jan 1970 00:00:05 GMT' },
+                    status: 503,
+                }),
+            )
+            .mockResolvedValueOnce(Response.json({ ok: true }))
+        const sleep = vi.fn<(milliseconds: number) => Promise<void>>(async () => {})
+
+        const response = await fetchWithRetry(fetcher, 'https://provider.test/read', undefined, {
+            now: () => 1000,
+            sleep,
+        })
+
+        expect(response.ok).toBe(true)
+        expect(sleep.mock.calls).toEqual([[2000], [4000]])
+    })
+
+    it('retries an attempt that times out and rejects invalid requests before fetching', async () => {
+        const fetcher = vi
+            .fn<TestFetch>()
+            .mockImplementationOnce(
+                (_input, init) =>
+                    new Promise((_resolve, reject) => {
+                        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+                    }),
+            )
+            .mockResolvedValueOnce(Response.json({ ok: true }))
+        const sleep = vi.fn<(milliseconds: number) => Promise<void>>(async () => {})
+
+        const response = await fetchWithRetry(fetcher, 'https://provider.test/read', undefined, {
+            random: () => 0,
+            sleep,
+            timeout: 1,
+        })
+
+        expect(response.ok).toBe(true)
+        expect(fetcher).toHaveBeenCalledTimes(2)
+        await expect(
+            fetchWithRetry(fetcher, 'not a url', undefined, { provider: 'test' }),
+        ).rejects.toMatchObject({ code: 'INSIGHT_C1002' })
+        await expect(
+            fetchWithRetry(fetcher, 'https://provider.test/read', {
+                headers: { authorization: 'Bearer a\nb' },
+            }),
+        ).rejects.toMatchObject({ code: 'INSIGHT_C1002' })
+        expect(fetcher).toHaveBeenCalledTimes(2)
     })
 
     it('aborts during backoff without another attempt', async () => {
