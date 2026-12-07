@@ -47,7 +47,6 @@ import {
 
 const concurrency = 8
 /** Settled slots at the head of the queue are dropped once there are this many and they fill half of it. */
-const compactAfter = 64
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] }
 
@@ -197,8 +196,7 @@ export const createInsight = <const TOptions extends CreateInsightOptions>(
     let hasQueryHooks = false
 
     const executions = new Map<string, Execution>()
-    const pending: (Execution | undefined)[] = []
-    let pendingHead = 0
+    const pending = new Set<Execution>()
     let active = 0
     let flushQueued = false
 
@@ -281,7 +279,7 @@ export const createInsight = <const TOptions extends CreateInsightOptions>(
             finish(execution, { value })
         } finally {
             active -= 1
-            if (!flushQueued && pendingHead < pending.length) {
+            if (!flushQueued && pending.size > 0) {
                 flushQueued = true
                 queueMicrotask(flush)
             }
@@ -308,18 +306,10 @@ export const createInsight = <const TOptions extends CreateInsightOptions>(
     const flush = () => {
         flushQueued = false
         const ready: Execution[] = []
-        while (pendingHead < pending.length && ready.length < concurrency - active) {
-            const execution = pending[pendingHead]
-            pending[pendingHead] = undefined
-            pendingHead += 1
-            if (execution && hasCallers(execution)) ready.push(execution)
-        }
-        if (pendingHead === pending.length) {
-            pending.length = 0
-            pendingHead = 0
-        } else if (pendingHead >= compactAfter && pendingHead * 2 >= pending.length) {
-            pending.splice(0, pendingHead)
-            pendingHead = 0
+        for (const execution of pending) {
+            if (ready.length >= concurrency - active) break
+            pending.delete(execution)
+            if (hasCallers(execution)) ready.push(execution)
         }
         active += ready.length
         for (let index = 0; index < ready.length; index += 1)
@@ -336,7 +326,7 @@ export const createInsight = <const TOptions extends CreateInsightOptions>(
             execution = created
             executions.set(plan.key, created)
             if (plan.mode === 'live') {
-                pending.push(created)
+                pending.add(created)
                 if (!flushQueued) {
                     flushQueued = true
                     queueMicrotask(flush)
@@ -354,6 +344,7 @@ export const createInsight = <const TOptions extends CreateInsightOptions>(
                     reject(signal?.reason)
                     if (hasCallers(shared)) return
                     if (executions.get(plan.key) === shared) executions.delete(plan.key)
+                    pending.delete(shared)
                     shared.controller?.abort(signal?.reason)
                 },
                 reject,
