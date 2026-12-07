@@ -2,6 +2,7 @@
 
 import {
     context,
+    SpanKind,
     trace,
     TraceFlags,
     type Context,
@@ -19,6 +20,7 @@ interface RecordedSpan {
     attributes: Record<string, unknown>
     ended: number
     exceptions: unknown[]
+    kind: SpanKind | undefined
     name: string
     parent: RecordedSpan | undefined
     status: unknown
@@ -34,6 +36,7 @@ const recordingTracer = () => {
             attributes: { ...options.attributes },
             ended: 0,
             exceptions: [],
+            kind: options.kind,
             name,
             parent: parentSpan ? bySpan.get(parentSpan) : undefined,
             status: undefined,
@@ -150,15 +153,67 @@ describe('otelPlugin', () => {
         })
 
         await expect(insight.query(query)).rejects.toBe(failure)
-        // @ts-expect-error invalid queries fail validation before any span starts
+        expect(spans).toHaveLength(2)
+        for (const span of spans) {
+            expect(span).toMatchObject({
+                ended: 1,
+                exceptions: [failure],
+                status: { code: 2, message: 'down' },
+            })
+        }
+
+        // A query that fails validation still records one short error span.
+        // @ts-expect-error the invalid query is deliberate
         await expect(insight.query({ ...query, select: { missing: true } })).rejects.toMatchObject({
             code: 'INSIGHT_Q2002',
         })
+        expect(spans).toHaveLength(3)
+        expect(spans[2]).toMatchObject({
+            attributes: { 'insight.scope': 'default' },
+            ended: 1,
+            exceptions: [expect.objectContaining({ code: 'INSIGHT_Q2002' })],
+            name: 'insight.query',
+            parent: undefined,
+            status: { code: 2 },
+        })
+    })
 
-        expect(spans).toHaveLength(2)
-        for (const span of spans) {
-            expect(span).toMatchObject({ ended: 1, exceptions: [failure], status: { code: 2 } })
-        }
+    it('parents executions to their own query, never to another request context', async () => {
+        const { spans, tracer } = recordingTracer()
+        let release!: () => void
+        const blocked = new Promise<void>((resolve) => {
+            release = resolve
+        })
+        const insight = client(tracer, async () => {
+            await blocked
+            return { aggregate: { spent: 1 } }
+        })
+        const other = trace.setSpan(
+            context.active(),
+            trace.wrapSpanContext({
+                spanId: '1111111111111111',
+                traceFlags: TraceFlags.SAMPLED,
+                traceId: '22222222222222222222222222222222',
+            }),
+        )
+        const controller = new AbortController()
+
+        const pending = insight.query(query, { signal: controller.signal })
+        // Another request's context is active when the scheduler starts the execution.
+        const activeSpy = vi.spyOn(context, 'active').mockReturnValue(other)
+        await vi.waitFor(() => expect(spans).toHaveLength(2))
+        activeSpy.mockRestore()
+        controller.abort(new Error('caller left'))
+        await expect(pending).rejects.toThrow('caller left')
+        release()
+
+        expect(spans[1]).toMatchObject({
+            kind: SpanKind.CLIENT,
+            name: 'insight.provider.execute',
+            parent: spans[0],
+        })
+        // The query settled first, so it closed the execution it left open.
+        expect(spans.map(({ ended }) => ended)).toEqual([1, 1])
     })
 
     it('reads the active trace context only when a valid span is active', () => {

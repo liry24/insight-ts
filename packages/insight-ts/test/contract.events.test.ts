@@ -173,6 +173,109 @@ describe('events plugin', () => {
         expect(retried.mock.calls[0]?.[0]).toBe(delivered.mock.calls[0]?.[0])
     })
 
+    it('keeps the schema as this, rejects non-object and reserved properties, and names issue paths', async () => {
+        const delivered = vi.fn<EventDestination['track']>()
+        // A schema library whose `validate` method reads its own state through `this`.
+        class KindSchema {
+            readonly allowed = new Set(['docs', 'api'])
+            readonly vendor = 'test'
+            readonly version = 1
+            validate(value: unknown) {
+                const kind =
+                    typeof value === 'object' && value !== null && 'kind' in value
+                        ? value.kind
+                        : undefined
+                // A loose schema passes other own properties through.
+                return typeof value === 'object' &&
+                    value !== null &&
+                    typeof kind === 'string' &&
+                    this.allowed.has(kind)
+                    ? { value: { ...value, kind } }
+                    : {
+                          issues: [
+                              { message: 'Unknown kind', path: [{ key: 'kind' }] },
+                              { message: 'Second issue', path: ['nested', 0] },
+                          ],
+                      }
+            }
+        }
+        const schema: StandardSchemaV1<{ kind: string }> = { '~standard': new KindSchema() }
+        const insight = createInsight({
+            plugins: [
+                eventsPlugin({
+                    destinations: [destinationOf(delivered)],
+                    events: { search: schema },
+                }),
+            ],
+            providers: [],
+        })
+
+        await insight.events.track('search', { kind: 'docs' })
+        const event = delivered.mock.calls[0]?.[0]
+        expect(Object.isFrozen(event)).toBe(true)
+        expect(Object.isFrozen(event?.properties)).toBe(true)
+
+        const invalid = await insight.events
+            .track('search', { kind: 'secret-value' })
+            .catch((error: unknown) => error)
+        expect(invalid).toMatchObject({
+            code: 'INSIGHT_E3001',
+            message: expect.stringContaining('kind: Unknown kind; nested.0: Second issue'),
+        })
+        expect(String(invalid)).not.toContain('secret-value')
+        await Promise.all(
+            [null, ['docs'], new Date()].map((properties) =>
+                expect(
+                    // @ts-expect-error JavaScript callers can pass anything
+                    insight.events.track('search', properties),
+                ).rejects.toMatchObject({ code: 'INSIGHT_E3001' }),
+            ),
+        )
+        const reserved = Object.defineProperty({ kind: 'docs' }, '__proto__', {
+            enumerable: true,
+            value: 'x',
+        })
+        await expect(insight.events.track('search', reserved)).rejects.toMatchObject({
+            code: 'INSIGHT_E3001',
+        })
+        await expect(
+            // @ts-expect-error event names are strings
+            insight.events.track(42),
+        ).rejects.toMatchObject({ code: 'INSIGHT_E3001' })
+        const unknown = await insight.events
+            // @ts-expect-error unknown events are rejected at runtime
+            .track('evil\r\nINJECTED')
+            .catch((error: unknown) => error)
+        expect(unknown).toMatchObject({ code: 'INSIGHT_E3001' })
+        expect(String(unknown)).not.toMatch(/[\r\n]/)
+        expect(delivered).toHaveBeenCalledOnce()
+    })
+
+    it('throws every destination failure together and survives a failing traceContext', async () => {
+        const first = new Error('first down')
+        const second = new Error('second down')
+        const insight = createInsight({
+            plugins: [
+                eventsPlugin({
+                    destinations: [
+                        destinationOf(() => Promise.reject(first)),
+                        destinationOf(() => Promise.reject(second)),
+                    ],
+                    events: { ping: true },
+                    traceContext: () => {
+                        throw new Error('no tracer')
+                    },
+                }),
+            ],
+            providers: [],
+        })
+
+        const error = await insight.events.track('ping').catch((caught: unknown) => caught)
+
+        expect(error).toBeInstanceOf(AggregateError)
+        expect(error).toMatchObject({ errors: [first, second] })
+    })
+
     it('exposes events only on clients configured with the plugin', () => {
         const insight = createInsight({ providers: [] })
 

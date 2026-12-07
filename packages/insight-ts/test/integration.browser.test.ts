@@ -2,6 +2,7 @@ import * as v from 'valibot'
 import { describe, expect, it, vi } from 'vitest'
 
 import { createInsight } from '../src/core/index.ts'
+import { insightDiagnostics } from '../src/diagnostics/index.ts'
 import {
     eventsPlugin,
     relayEvents,
@@ -57,19 +58,82 @@ describe('createBrowserInsight', () => {
 
     it('flushes on the configured timer and allows events without properties', async () => {
         vi.useFakeTimers()
-        const send = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }))
-        const insight = createBrowserInsight<Events>({ fetch: send, flushIntervalMs: 25 })
+        try {
+            const send = vi
+                .fn<typeof fetch>()
+                .mockResolvedValue(new Response(null, { status: 204 }))
+            const insight = createBrowserInsight<Events>({ fetch: send, flushIntervalMs: 25 })
 
-        insight.track('setupCreated')
-        await vi.advanceTimersByTimeAsync(24)
-        expect(send).not.toHaveBeenCalled()
-        await vi.advanceTimersByTimeAsync(1)
-        await insight.flush()
+            insight.track('setupCreated')
+            await vi.advanceTimersByTimeAsync(24)
+            expect(send).not.toHaveBeenCalled()
+            await vi.advanceTimersByTimeAsync(1)
+            await insight.flush()
 
-        expect(JSON.parse(requestBody(send, 0))).toEqual({
-            events: [{ name: 'setupCreated', properties: {} }],
+            expect(JSON.parse(requestBody(send, 0))).toEqual({
+                events: [{ name: 'setupCreated' }],
+            })
+            // Ordinary sends leave the keepalive budget to the page's exit.
+            expect(send.mock.calls[0]?.[1]?.keepalive).toBe(false)
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('schedules events tracked while a flush settles and stops on dispose', async () => {
+        vi.useFakeTimers()
+        try {
+            let respond!: (response: Response) => void
+            const send = vi
+                .fn<typeof fetch>()
+                .mockImplementationOnce(
+                    () =>
+                        new Promise((resolve) => {
+                            respond = resolve
+                        }),
+                )
+                .mockResolvedValue(new Response(null, { status: 204 }))
+            const insight = createBrowserInsight<Events>({ fetch: send, flushIntervalMs: 25 })
+
+            insight.track('setupCreated')
+            const first = insight.flush()
+            respond(new Response(null, { status: 204 }))
+            // Tracked after the batch was delivered but before the flush promise settled.
+            await Promise.resolve()
+            insight.track('signup', { plan: 'pro' })
+            await first
+            await vi.advanceTimersByTimeAsync(25)
+            expect(send).toHaveBeenCalledTimes(2)
+
+            insight.track('setupCreated')
+            insight.dispose()
+            await vi.advanceTimersByTimeAsync(1000)
+            expect(send).toHaveBeenCalledTimes(2)
+            await insight.flush()
+            expect(send).toHaveBeenCalledTimes(3)
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
+    it('reports properties that are not JSON instead of throwing', () => {
+        const send = vi.fn<typeof fetch>()
+        const onError = vi.fn<(error: unknown, context: BrowserInsightErrorContext) => void>()
+        const insight = createBrowserInsight({ fetch: send, onError })
+        const cyclic: Record<string, unknown> = {}
+        cyclic.self = cyclic
+
+        expect(() => insight.track('cyclic', cyclic)).not.toThrow()
+        expect(() => insight.track('big', { value: 1n })).not.toThrow()
+
+        expect(onError).toHaveBeenCalledTimes(2)
+        expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: 'INSIGHT_E3001' }), {
+            dropped: 1,
+            reason: 'invalid-event',
+            retries: 0,
         })
-        vi.useRealTimers()
+        insight.dispose()
+        expect(send).not.toHaveBeenCalled()
     })
 
     it('flushes immediately at byte limits and bounds queue overflow', async () => {
@@ -129,42 +193,99 @@ describe('createBrowserInsight', () => {
         })
     })
 
-    it('reports oversized events and flushes on pagehide with keepalive', async () => {
+    it('reports oversized events and sends every batch with keepalive when the page leaves', async () => {
         const addEventListener = vi.fn<(name: string, listener: () => void) => void>()
+        const removeEventListener = vi.fn<(name: string, listener: () => void) => void>()
         vi.stubGlobal('addEventListener', addEventListener)
-        const send = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }))
-        const onError = vi.fn<(error: unknown, context: BrowserInsightErrorContext) => void>()
-        const insight = createBrowserInsight<Events>({
-            fetch: send,
-            flushIntervalMs: 10_000,
-            maxBatchBytes: 60,
-            onError,
-        })
+        vi.stubGlobal('removeEventListener', removeEventListener)
+        const visibility = { visibilityState: 'visible' }
+        vi.stubGlobal('document', visibility)
+        try {
+            const send = vi
+                .fn<typeof fetch>()
+                .mockResolvedValue(new Response(null, { status: 204 }))
+            const onError = vi.fn<(error: unknown, context: BrowserInsightErrorContext) => void>()
+            const insight = createBrowserInsight<Events>({
+                fetch: send,
+                flushIntervalMs: 10_000,
+                maxBatchBytes: 60,
+                maxBatchSize: 1,
+                onError,
+            })
+            const listener = (name: string) => {
+                // The latest client's listener.
+                const found = addEventListener.mock.calls.findLast(([event]) => event === name)?.[1]
+                if (!found) throw new TypeError(`Missing ${name} listener`)
+                return found
+            }
 
-        insight.track('signup', { plan: 'x'.repeat(100) })
-        expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: 'INSIGHT_E3001' }), {
-            dropped: 1,
-            reason: 'event-too-large',
-            retries: 0,
-        })
-        insight.track('setupCreated')
-        const pagehide = addEventListener.mock.calls.find(([name]) => name === 'pagehide')?.[1]
-        if (!pagehide) throw new TypeError('Missing pagehide listener')
-        pagehide()
-        await vi.waitFor(() => expect(send).toHaveBeenCalledOnce())
-        expect(send.mock.calls[0]?.[1]?.keepalive).toBe(true)
-        vi.unstubAllGlobals()
+            insight.track('signup', { plan: 'x'.repeat(100) })
+            expect(onError).toHaveBeenCalledWith(
+                expect.objectContaining({ code: 'INSIGHT_E3001' }),
+                { dropped: 1, reason: 'event-too-large', retries: 0 },
+            )
+            insight.dispose()
+            send.mockClear()
+            let respond!: (response: Response) => void
+            send.mockImplementationOnce(
+                () =>
+                    new Promise((resolve) => {
+                        respond = resolve
+                    }),
+            )
+            const fresh = createBrowserInsight<Events>({
+                fetch: send,
+                flushIntervalMs: 10_000,
+                maxBatchSize: 20,
+            })
+            fresh.track('setupCreated')
+            const pending = fresh.flush()
+            // Queued behind the request in flight: two batches.
+            for (let index = 0; index < 25; index += 1) fresh.track('setupCreated')
+            visibility.visibilityState = 'hidden'
+            listener('visibilitychange')()
+            // Both leave at once with keepalive, without waiting for the request in flight.
+            expect(send).toHaveBeenCalledTimes(3)
+            expect(send.mock.calls.slice(1).map(([, init]) => init?.keepalive)).toEqual([
+                true,
+                true,
+            ])
+            respond(new Response(null, { status: 204 }))
+            await pending
+
+            fresh.track('setupCreated')
+            listener('pagehide')()
+            expect(send).toHaveBeenCalledTimes(4)
+            expect(removeEventListener).toHaveBeenCalledWith('pagehide', expect.any(Function))
+            expect(removeEventListener).toHaveBeenCalledWith(
+                'visibilitychange',
+                expect.any(Function),
+            )
+            fresh.dispose()
+        } finally {
+            vi.unstubAllGlobals()
+        }
     })
 
-    it('rejects an invalid batch limit and a cross-origin relay', () => {
+    it('rejects invalid limits, an invalid endpoint, and a cross-origin relay', () => {
         expect(() => createBrowserInsight({ maxBatchSize: 101 })).toThrow(
             expect.objectContaining({ code: 'INSIGHT_C1002' }),
         )
-        vi.stubGlobal('location', new URL('https://app.example/'))
-        expect(() => createBrowserInsight({ endpoint: 'https://other.example/events' })).toThrow(
+        // Browsers let a closing page send at most 64 KiB.
+        expect(() => createBrowserInsight({ maxBatchBytes: 64 * 1024 + 1 })).toThrow(
             expect.objectContaining({ code: 'INSIGHT_C1002' }),
         )
-        vi.unstubAllGlobals()
+        vi.stubGlobal('location', new URL('https://app.example/'))
+        try {
+            expect(() =>
+                createBrowserInsight({ endpoint: 'https://other.example/events' }),
+            ).toThrow(expect.objectContaining({ code: 'INSIGHT_C1002' }))
+            expect(() => createBrowserInsight({ endpoint: 'http://[invalid' })).toThrow(
+                expect.objectContaining({ code: 'INSIGHT_C1002' }),
+            )
+        } finally {
+            vi.unstubAllGlobals()
+        }
     })
 })
 
@@ -267,12 +388,95 @@ describe('relayEvents', () => {
         })
         const body = JSON.stringify({ events: [{ name: 'signup', properties: { plan: 'free' } }] })
 
-        await expect(relayEvents(post(body), insight.events)).resolves.toMatchObject({
+        const onError = vi.fn<(error: unknown) => void>()
+        await expect(relayEvents(post(body), insight.events, { onError })).resolves.toMatchObject({
             status: 503,
         })
+        expect(onError).toHaveBeenCalledWith(expect.objectContaining({ message: 'down' }))
         await expect(relayEvents(post(body), { track: async () => {} })).rejects.toMatchObject({
             code: 'INSIGHT_C1002',
         })
+    })
+
+    it('delivers batches through trackBatch, answering 400 only when every failure is invalid', async () => {
+        const trackBatch = vi.fn<NonNullable<EventDestination['trackBatch']>>()
+        const track = vi.fn<EventDestination['track']>()
+        const rejecting = vi.fn<EventDestination['track']>(async (event) => {
+            if (event.properties.plan === 'pro') throw new Error('down')
+        })
+        const insight = createInsight({
+            plugins: [
+                eventsPlugin({
+                    destinations: [{ track, trackBatch }, { track: rejecting }],
+                    events,
+                }),
+            ],
+            providers: [],
+        })
+        const onError = vi.fn<(error: unknown) => void>()
+        const body = batch(
+            { name: 'signup', properties: { plan: 'free' } },
+            { name: 'signup', properties: { plan: 'pro' } },
+        )
+
+        await expect(relayEvents(post(body), insight.events, { onError })).resolves.toMatchObject({
+            status: 503,
+        })
+        expect(trackBatch).toHaveBeenCalledOnce()
+        expect(trackBatch.mock.calls[0]?.[0]).toHaveLength(2)
+        expect(track).not.toHaveBeenCalled()
+        // The other destination still received both events.
+        expect(rejecting).toHaveBeenCalledTimes(2)
+        expect(onError).toHaveBeenCalledOnce()
+
+        const invalid = createInsight({
+            plugins: [
+                eventsPlugin({
+                    destinations: [
+                        {
+                            track: () => {
+                                throw insightDiagnostics.INSIGHT_E3001({ message: 'Too large' })
+                            },
+                        },
+                    ],
+                    events,
+                }),
+            ],
+            providers: [],
+        })
+        await expect(
+            relayEvents(post(body), invalid.events, { onError: () => {} }),
+        ).resolves.toMatchObject({ status: 400 })
+    })
+
+    it('finds a controller another copy of the SDK registered and keeps server faults as errors', async () => {
+        const { delivered, relay } = setup()
+        const pipeline = {
+            deliver: vi.fn<() => Promise<void>>(async () => {}),
+            prepare: vi.fn<() => Promise<never>>(async () => {
+                throw new TypeError('storage unavailable')
+            }),
+        }
+        const foreign = Object.freeze(
+            Object.defineProperty({}, Symbol.for('insight-ts.events.pipeline'), {
+                value: pipeline,
+            }),
+        )
+        const valid = batch({ name: 'signup', properties: { plan: 'free' } })
+
+        // A server fault is not the client's: it propagates for the host to answer 500.
+        await expect(relayEvents(post(valid), foreign)).rejects.toThrow('storage unavailable')
+        expect(pipeline.prepare).toHaveBeenCalledOnce()
+        await expect(
+            relay(
+                new Request('https://app.example/api/_insight/events', {
+                    body: new Uint8Array([0x7b, 0xff, 0x7d]),
+                    headers: { 'content-type': 'application/json' },
+                    method: 'POST',
+                }),
+            ),
+        ).resolves.toMatchObject({ status: 400 })
+        expect(delivered).not.toHaveBeenCalled()
     })
 })
 

@@ -18,6 +18,7 @@ import type {
     NormalizedMetricQuery,
     QueryQuality,
 } from './schema.ts'
+import { reportUncaught } from './shared.ts'
 import type {
     AdapterExecution,
     ConfigValidation,
@@ -112,18 +113,13 @@ const emit = <T>(hooks: readonly ((event: T) => void)[], event: T): void => {
     for (let index = 0; index < hooks.length; index += 1) hooks[index]!(event)
 }
 
-/**
- * Run hooks that observe a settled outcome. Their exceptions never change it: they are reported
- * with `reportError` where the runtime has it, and logged otherwise.
- */
+/** Run hooks that observe a settled outcome. Their exceptions never change it; they are reported. */
 const notify = <T>(hooks: readonly ((event: T) => void)[], event: T): void => {
     for (let index = 0; index < hooks.length; index += 1) {
         try {
             hooks[index]!(event)
         } catch (error) {
-            if (typeof globalThis.reportError === 'function') globalThis.reportError(error)
-            // oxlint-disable-next-line no-console -- the last resort where reportError is missing
-            else console.error(error)
+            reportUncaught(error)
         }
     }
 }

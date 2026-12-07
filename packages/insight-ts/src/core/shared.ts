@@ -74,6 +74,16 @@ const editDistance = (left: string, right: string): number => {
     return previous[right.length]!
 }
 
+/**
+ * Report an error nothing can handle, such as a hook's after the outcome settled: with
+ * `reportError` where the runtime has it, and logged otherwise.
+ */
+export const reportUncaught = (error: unknown): void => {
+    if (typeof globalThis.reportError === 'function') globalThis.reportError(error)
+    // oxlint-disable-next-line no-console -- the last resort where reportError is missing
+    else console.error(error)
+}
+
 export const compareStrings = (left: string, right: string): number =>
     left < right ? -1 : left > right ? 1 : 0
 
