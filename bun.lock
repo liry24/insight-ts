@@ -30,7 +30,7 @@
     },
     "packages/insight-ts": {
       "name": "insight-ts",
-      "version": "0.0.1-alpha.2",
+      "version": "0.0.1-alpha.3",
       "dependencies": {
         "nostics": "1.4.0",
       },
