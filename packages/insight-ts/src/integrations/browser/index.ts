@@ -256,8 +256,10 @@ export const createBrowserInsight = <Events extends object = InsightEventMap>(
         return flushing
     }
 
+    let disposed = false
+
     const scheduleFlush = (): void => {
-        if (timer || flushing) return
+        if (disposed || timer || flushing) return
         timer = setTimeout(() => {
             timer = undefined
             void flush().catch(() => {})
@@ -303,18 +305,22 @@ export const createBrowserInsight = <Events extends object = InsightEventMap>(
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') flushOnExit()
     }
 
-    const listening = typeof globalThis.addEventListener === 'function'
-    if (listening) {
-        globalThis.addEventListener('pagehide', flushOnExit)
-        globalThis.addEventListener('visibilitychange', onVisibilityChange)
-    }
+    const listeningPagehide = typeof globalThis.addEventListener === 'function'
+    const visibilityTarget =
+        typeof document !== 'undefined' && typeof document.addEventListener === 'function'
+            ? document
+            : listeningPagehide
+              ? globalThis
+              : undefined
+    if (listeningPagehide) globalThis.addEventListener('pagehide', flushOnExit)
+    visibilityTarget?.addEventListener('visibilitychange', onVisibilityChange)
 
     return {
         dispose() {
+            disposed = true
             clearTimer()
-            if (!listening) return
-            globalThis.removeEventListener('pagehide', flushOnExit)
-            globalThis.removeEventListener('visibilitychange', onVisibilityChange)
+            if (listeningPagehide) globalThis.removeEventListener('pagehide', flushOnExit)
+            visibilityTarget?.removeEventListener('visibilitychange', onVisibilityChange)
         },
         flush,
         track(name, ...[properties]) {
