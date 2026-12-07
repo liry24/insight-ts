@@ -39,7 +39,7 @@ export const compileEvents = (events: EventDefinitions): ReadonlyMap<string, Eve
             )
         }
         const check = (result: unknown): EventProperties => {
-            if (!isRecord(result)) throw invalidEvent(`Event "${name}" schema returned no result`)
+            if (!isObject(result)) throw invalidEvent(`Event "${name}" schema returned no result`)
             if (Array.isArray(result.issues)) throw invalidProperties(name, result.issues)
             return flatProperties(result.value, name)
         }
@@ -50,7 +50,7 @@ export const compileEvents = (events: EventDefinitions): ReadonlyMap<string, Eve
             }
             // Schemas may keep state on themselves, so `validate` keeps its `this`.
             const result: unknown = validate.call(standard, properties ?? {})
-            return result instanceof Promise ? result.then(check) : check(result)
+            return isThenable(result) ? Promise.resolve(result).then(check) : check(result)
         })
     }
     return validators
@@ -60,10 +60,10 @@ export const compileEvents = (events: EventDefinitions): ReadonlyMap<string, Eve
 const invalidProperties = (name: string, issues: readonly unknown[]) => {
     const described = issues.slice(0, maximumIssues).map((issue) => {
         const message =
-            isRecord(issue) && typeof issue.message === 'string'
+            isObject(issue) && typeof issue.message === 'string'
                 ? issue.message.slice(0, maximumIssueMessage)
                 : 'Invalid value'
-        const path = isRecord(issue) && Array.isArray(issue.path) ? pathOf(issue.path) : ''
+        const path = isObject(issue) && Array.isArray(issue.path) ? pathOf(issue.path) : ''
         return path ? `${path}: ${message}` : message
     })
     if (issues.length > maximumIssues) described.push(`${issues.length - maximumIssues} more`)
@@ -75,7 +75,7 @@ const invalidProperties = (name: string, issues: readonly unknown[]) => {
 const pathOf = (path: readonly unknown[]): string =>
     path
         .map((segment) => {
-            const key: unknown = isRecord(segment) ? segment.key : segment
+            const key: unknown = isObject(segment) ? segment.key : segment
             return typeof key === 'string' || typeof key === 'number' ? String(key) : '?'
         })
         .join('.')
@@ -165,3 +165,6 @@ const pause = (milliseconds: number): Promise<void> =>
 
 const isEmptyRecord = (value: unknown): boolean =>
     isRecord(value) && Object.keys(value).length === 0
+
+const isThenable = (value: unknown): value is PromiseLike<unknown> =>
+    isObject(value) && typeof value.then === 'function'
