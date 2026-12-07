@@ -40,7 +40,7 @@ export interface StandardSchemaV1<Input = unknown, Output = Input> {
         readonly types?: { readonly input: Input; readonly output: Output } | undefined
         readonly validate: (
             value: unknown,
-        ) => StandardSchemaResult<Output> | Promise<StandardSchemaResult<Output>>
+        ) => StandardSchemaResult<Output> | PromiseLike<StandardSchemaResult<Output>>
         readonly vendor: string
         readonly version: 1
     }

@@ -287,6 +287,26 @@ describe('createBrowserInsight', () => {
             vi.unstubAllGlobals()
         }
     })
+
+    it('counts multibyte and surrogate-pair UTF-8 bytes accurately against maxBatchBytes', async () => {
+        const sent: string[] = []
+        const errors: unknown[] = []
+        const client = createBrowserInsight({
+            endpoint: 'https://example.test/api/_insight/events',
+            fetch: (_input, init) => {
+                if (typeof init?.body === 'string') sent.push(init.body)
+                return Promise.resolve(new Response(null, { status: 204 }))
+            },
+            maxBatchBytes: 64,
+            onError: (error) => errors.push(error),
+        })
+        // Each emoji is 4 UTF-8 bytes (2 UTF-16 code units); 10 emojis = 40 bytes + JSON wrapper > 64.
+        client.track('emoji', { text: '😀'.repeat(10) })
+        await client.flush()
+        client.dispose()
+        expect(sent).toHaveLength(0)
+        expect(errors).toHaveLength(1)
+    })
 })
 
 describe('relayEvents', () => {

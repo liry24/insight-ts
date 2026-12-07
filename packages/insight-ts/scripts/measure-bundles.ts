@@ -268,7 +268,9 @@ function assertExcludes(
     forbidden: readonly string[],
 ): void {
     for (const entry of entries) {
-        const graph = normalize(modules.get(entry) ?? [])
+        const entryModules = modules.get(entry)
+        if (!entryModules) throw new Error(`Missing bundle measurement for entry "${entry}"`)
+        const graph = normalize(entryModules)
         for (const dependency of forbidden) {
             if (graph.includes(dependency)) {
                 throw new Error(`${entry} consumer includes forbidden dependency ${dependency}`)
