@@ -361,6 +361,11 @@ const compareOf = (
         return rangeOf(previousStart(from, to, grain, timezone), from, 'compare')
     }
     if (!isRecord(value)) throw invalidQuery('compare must be "previous_period" or { from, to }')
+    for (const key of Object.keys(value)) {
+        if (key !== 'from' && key !== 'to') {
+            throw invalidQuery(`Unknown compare field: ${key}`)
+        }
+    }
     // normalizeTimeRange validates both ends.
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
     return normalizeTimeRange(value as unknown as TimeRange)
