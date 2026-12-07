@@ -268,12 +268,23 @@ export const createBrowserInsight = <Events extends object = InsightEventMap>(
         void flush().catch(() => {})
     }
 
-    /** The page may not come back: send everything now, with keepalive, and retry nothing. */
+    /** The page may not come back: send everything now, respecting the 64 KiB keepalive budget. */
     const flushOnExit = (): void => {
         clearTimer()
+        let keepaliveBudget = maximumBatchBytes
         while (activeCount() > 0) {
             const batch = takeBatch()
-            post(batch.body, true).then(
+            const bytes = utf8Length(batch.body)
+            const keepalive = bytes <= keepaliveBudget
+            if (keepalive) keepaliveBudget -= bytes
+            let request: Promise<Response>
+            try {
+                request = post(batch.body, keepalive)
+            } catch (error) {
+                drop(error, 'send', batch.count)
+                continue
+            }
+            request.then(
                 (response) => {
                     if (response.ok) return
                     response.body?.cancel().catch(() => undefined)
