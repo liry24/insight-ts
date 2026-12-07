@@ -265,6 +265,25 @@ describe('query errors', () => {
         >()
     })
 
+    it('marks optional groupBy, grain, and compare parts optional in the result', () => {
+        const flag = Math.random() > 0.5
+        const pending = insight.scopes.web.query({
+            ...(flag ? { compare: 'previous_period' as const } : {}),
+            groupBy: flag ? { country: true as const } : {},
+            select: { visits: true },
+            time: { ...day, ...(flag ? { grain: 'day' as const } : {}) },
+        })
+        type Result = Awaited<typeof pending>
+        expectTypeOf<Result['comparison']>().toExtend<
+            { readonly aggregate: { readonly visits: number | null } } | undefined
+        >()
+        expectTypeOf<undefined>().toExtend<Result['comparison']>()
+        expectTypeOf<undefined>().toExtend<Result['rows']>()
+        type Row = NonNullable<Result['rows']>[number]
+        expectTypeOf<undefined>().toExtend<Row['dimensions']>()
+        expectTypeOf<undefined>().toExtend<Row['time']>()
+    })
+
     it('rejects unknown Scopes', () => {
         // @ts-expect-error Scope names are inferred from configuration
         void insight.scopes.seo
