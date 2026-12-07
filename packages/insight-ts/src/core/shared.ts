@@ -11,7 +11,11 @@ export const utf8Decoder = new TextDecoder('utf-8', { fatal: true })
 export const isRecord = <T>(value: T): value is T & Record<string, unknown> => {
     if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
     const prototype: unknown = Object.getPrototypeOf(value)
-    return prototype === Object.prototype || prototype === null
+    return (
+        prototype === Object.prototype ||
+        prototype === null ||
+        Object.getPrototypeOf(prototype) === null
+    )
 }
 
 /**
