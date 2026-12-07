@@ -1,12 +1,11 @@
 import { Diagnostic } from 'nostics'
 
 import {
-    docsOf,
     insightDiagnostics,
-    providerFixes,
     type InsightErrorCode,
     type ProviderFailure,
 } from '../diagnostics/catalog.ts'
+import { docsOf, insightErrorTag, providerFixes } from '../diagnostics/fixes.ts'
 import { closest, isRecord } from './shared.ts'
 
 export type { InsightErrorCode, InsightWarningCode } from '../diagnostics/catalog.ts'
@@ -17,9 +16,26 @@ export type { InsightErrorCode, InsightWarningCode } from '../diagnostics/catalo
  */
 export type InsightError = Diagnostic<unknown, InsightErrorCode>
 
-/** Whether `error` is an error Insight raised, including `ProviderError`. */
+/** The options every error factory accepts. */
+interface ErrorOptions {
+    /** The error that caused this one. */
+    readonly cause?: unknown
+}
+
+/**
+ * The tag every `ProviderError` carries, shared across copies of the package through the global
+ * symbol registry, so `isProviderError` holds for errors another bundled copy raised.
+ */
+const providerErrorTag: unique symbol = Symbol.for('insight-ts.ProviderError')
+
+const hasTag = (value: unknown, tag: symbol): boolean =>
+    typeof value === 'object' && value !== null && Reflect.get(value, tag) === true
+
+/** Whether `error` is an error Insight raised, including `ProviderError`, by any copy of Insight. */
 export const isInsightError = (error: unknown): error is InsightError =>
-    insightDiagnostics.is(error) && !error.code.startsWith('INSIGHT_W')
+    (insightDiagnostics.is(error) && !error.code.startsWith('INSIGHT_W')) ||
+    isProviderError(error) ||
+    hasTag(error, insightErrorTag)
 
 /** The options of `new ProviderError(provider, message, options)`. */
 export interface ProviderErrorOptions {
@@ -69,7 +85,10 @@ export class ProviderError extends Diagnostic<ProviderFailure, ProviderErrorCode
             },
             new.target,
         )
-        for (const tag of registryTags()) Reflect.set(this, tag, 1)
+        for (const [tag, descriptor] of registryTags(code)) {
+            Object.defineProperty(this, tag, descriptor)
+        }
+        Object.defineProperty(this, providerErrorTag, { value: true })
         this.provider = provider
         this.providerCode = options.providerCode
         this.retryable = retryable
@@ -77,20 +96,28 @@ export class ProviderError extends Diagnostic<ProviderFailure, ProviderErrorCode
     }
 }
 
-let tags: readonly symbol[] | undefined
+const tags = new Map<ProviderErrorCode, readonly (readonly [symbol, PropertyDescriptor])[]>()
 
 /**
  * `insightDiagnostics.is` recognizes only diagnostics its handles built, by a private tag. A
- * `ProviderError` copies that tag so that `INSIGHT_P5001.is(error)` holds as well. See UPSTREAM.md.
+ * `ProviderError` copies the tags of a diagnostic the catalog built for the same code, so
+ * `INSIGHT_P5001.is(error)` holds as well. See UPSTREAM.md.
  */
-const registryTags = (): readonly symbol[] =>
-    (tags ??= Object.getOwnPropertySymbols(
-        insightDiagnostics.INSIGHT_P5001({ message: '', provider: '', retryable: false }),
-    ))
+const registryTags = (code: ProviderErrorCode) => {
+    let list = tags.get(code)
+    if (!list) {
+        const sample = insightDiagnostics[code]({ message: '', provider: '' })
+        list = Object.getOwnPropertySymbols(sample).map(
+            (tag) => [tag, Object.getOwnPropertyDescriptor(sample, tag)!] as const,
+        )
+        tags.set(code, list)
+    }
+    return list
+}
 
-/** Whether `error` is a `ProviderError`. */
+/** Whether `error` is a `ProviderError`, from any copy of Insight. */
 export const isProviderError = (error: unknown): error is ProviderError =>
-    error instanceof ProviderError
+    error instanceof ProviderError || hasTag(error, providerErrorTag)
 
 export const retryableStatuses: ReadonlySet<number> = new Set([429, 500, 502, 503, 504])
 
@@ -101,45 +128,45 @@ export const networkError = (provider: string, cause: unknown): ProviderError =>
         retryable: true,
     })
 
-export const missingConfiguration = (message: string): InsightError =>
-    insightDiagnostics.INSIGHT_C1001({ message })
+export const missingConfiguration = (message: string, options: ErrorOptions = {}): InsightError =>
+    insightDiagnostics.INSIGHT_C1001({ cause: options.cause, message })
 
-export const invalidConfiguration = (message: string): InsightError =>
-    insightDiagnostics.INSIGHT_C1002({ message })
+export const invalidConfiguration = (message: string, options: ErrorOptions = {}): InsightError =>
+    insightDiagnostics.INSIGHT_C1002({ cause: options.cause, message })
 
-export const unknownScope = (scope: string, known: readonly string[]): InsightError =>
-    insightDiagnostics.INSIGHT_C1003({ known, scope })
+export const unknownScope = (
+    scope: string,
+    known: readonly string[],
+    options: ErrorOptions = {},
+): InsightError => insightDiagnostics.INSIGHT_C1003({ cause: options.cause, known, scope })
 
-export const metricCollision = (metric: string, scope: string): InsightError =>
-    insightDiagnostics.INSIGHT_C1004({ metric, scope })
-
-export const invalidQuery = (message: string): InsightError =>
-    insightDiagnostics.INSIGHT_Q2001({ message })
+export const invalidQuery = (message: string, options: ErrorOptions = {}): InsightError =>
+    insightDiagnostics.INSIGHT_Q2001({ cause: options.cause, message })
 
 export const requireRecord = (value: unknown, name: string): Record<string, unknown> => {
     if (!isRecord(value)) throw invalidQuery(`${name} must be an object`)
     return value
 }
 
-export const unsupportedMetric = (metric: string, known: readonly string[]): InsightError =>
-    insightDiagnostics.INSIGHT_Q2002({ metric, suggestion: closest(metric, known) })
+export const unsupportedDimension = (
+    dimension: string,
+    known: readonly string[],
+    options: ErrorOptions = {},
+): InsightError =>
+    insightDiagnostics.INSIGHT_Q2003({
+        cause: options.cause,
+        dimension,
+        suggestion: closest(dimension, known),
+    })
 
-export const unsupportedDimension = (dimension: string, known: readonly string[]): InsightError =>
-    insightDiagnostics.INSIGHT_Q2003({ dimension, suggestion: closest(dimension, known) })
+export const unsupported = (message: string, options: ErrorOptions = {}): InsightError =>
+    insightDiagnostics.INSIGHT_Q2004({ cause: options.cause, message })
 
-export const unsupported = (message: string): InsightError =>
-    insightDiagnostics.INSIGHT_Q2004({ message })
+export const invalidEvent = (message: string, options: ErrorOptions = {}): InsightError =>
+    insightDiagnostics.INSIGHT_E3001({ cause: options.cause, message })
 
-export const crossAdapterQuery = (metrics: readonly string[]): InsightError =>
-    insightDiagnostics.INSIGHT_Q2005({ metrics })
+export const historyCorrupt = (location: string, options: ErrorOptions = {}): InsightError =>
+    insightDiagnostics.INSIGHT_H4001({ cause: options.cause, location })
 
-export const fillMissingWithoutGrain = (): InsightError => insightDiagnostics.INSIGHT_Q2006()
-
-export const invalidEvent = (message: string): InsightError =>
-    insightDiagnostics.INSIGHT_E3001({ message })
-
-export const historyCorrupt = (location: string): InsightError =>
-    insightDiagnostics.INSIGHT_H4001({ location })
-
-export const historyUnavailable = (message: string): InsightError =>
-    insightDiagnostics.INSIGHT_H4002({ message })
+export const historyUnavailable = (message: string, options: ErrorOptions = {}): InsightError =>
+    insightDiagnostics.INSIGHT_H4002({ cause: options.cause, message })

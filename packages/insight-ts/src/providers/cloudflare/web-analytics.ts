@@ -10,7 +10,7 @@ import type {
     NormalizedMetricQuery,
 } from '../../core/schema.ts'
 import { isRecord } from '../../core/shared.ts'
-import { utcBucketStart } from '../../core/time.ts'
+import { floorGrain } from '../../core/zoned.ts'
 import { fetchWithRetry } from '../shared/fetch-with-retry.ts'
 import {
     apiError,
@@ -413,7 +413,7 @@ const rollup = (
 ): WebAnalyticsRow[] => {
     const groups = new Map<string, WebAnalyticsRow>()
     for (const row of rows) {
-        const time = utcBucketStart(Date.parse(utcTimestamp(row.dimensions?.time)), grain)
+        const time = new Date(floorGrain(Date.parse(utcTimestamp(row.dimensions?.time)), grain, 'UTC')).toISOString()
         const dimensions: Record<string, unknown> = { ...row.dimensions, time }
         const key = JSON.stringify(requestDimensions.map((dimension) => dimensions[dimension]))
         const existing = groups.get(key)

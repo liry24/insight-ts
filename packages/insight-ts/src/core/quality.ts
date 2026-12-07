@@ -1,14 +1,34 @@
 import type { QueryQuality, Warning } from './schema.ts'
+import { isRecord } from './shared.ts'
 
-/** Combine Quality conservatively: any flag wins, the lowest sample rate wins, warnings dedupe. */
+const flags = ['approximate', 'partial', 'sampled', 'thresholded'] as const
+const sources: ReadonlySet<unknown> = new Set(['history', 'live', 'mixed'])
+
+const isWarning = (value: unknown): value is Warning =>
+    isRecord(value) && typeof value.code === 'string' && typeof value.message === 'string'
+
+/** Whether `value` is a well-formed `QueryQuality`. */
+export const isQuality = (value: unknown): value is QueryQuality => {
+    if (!isRecord(value)) return false
+    for (const flag of flags) {
+        if (value[flag] !== undefined && typeof value[flag] !== 'boolean') return false
+    }
+    const rate = value.sampleRate
+    if (rate !== undefined && (typeof rate !== 'number' || !(rate >= 0 && rate <= 1))) return false
+    if (value.source !== undefined && !sources.has(value.source)) return false
+    const { warnings } = value
+    return warnings === undefined || (Array.isArray(warnings) && warnings.every(isWarning))
+}
+
+/**
+ * Combine Quality conservatively: any flag wins, the lowest sample rate wins, warnings dedupe. A
+ * part without Quality counts as a part of unknown source, so a History part beside it is `mixed`.
+ */
 export const mergeQuality = (
     values: readonly (QueryQuality | undefined)[],
 ): QueryQuality | undefined => {
-    let approximate = false
-    let partial = false
-    let sampled = false
-    let thresholded = false
-    let sampleRate: number | undefined
+    const merged: QueryQuality = {}
+    let empty = true
     let source: QueryQuality['source']
     let mixedSource = false
     let missingSource = false
@@ -16,16 +36,20 @@ export const mergeQuality = (
 
     for (let index = 0; index < values.length; index += 1) {
         const quality = values[index]
-        if (quality === undefined) continue
-        if (quality.approximate) approximate = true
-        if (quality.partial) partial = true
-        if (quality.sampled) sampled = true
-        if (quality.thresholded) thresholded = true
-        if (quality.sampleRate !== undefined) {
-            sampleRate =
-                sampleRate === undefined
-                    ? quality.sampleRate
-                    : Math.min(sampleRate, quality.sampleRate)
+        if (quality === undefined) {
+            missingSource = true
+            continue
+        }
+        for (const flag of flags) {
+            if (quality[flag] === true) {
+                merged[flag] = true
+                empty = false
+            }
+        }
+        const rate = quality.sampleRate
+        if (typeof rate === 'number' && Number.isFinite(rate) && rate >= 0 && rate <= 1) {
+            merged.sampleRate = merged.sampleRate === undefined ? rate : Math.min(merged.sampleRate, rate)
+            empty = false
         }
         if (quality.source) {
             if (source === undefined) source = quality.source
@@ -39,33 +63,20 @@ export const mergeQuality = (
             for (let itemIndex = 0; itemIndex < items.length; itemIndex += 1) {
                 const item = items[itemIndex]!
                 const key = `${item.code}\0${item.message}`
-                if (!warnings.has(key))
+                if (!warnings.has(key)) {
                     warnings.set(key, { code: item.code, message: item.message })
+                }
             }
         }
     }
 
-    const mergedSource =
-        source === undefined ? undefined : mixedSource || missingSource ? 'mixed' : source
-    if (
-        !approximate &&
-        !partial &&
-        !sampled &&
-        !thresholded &&
-        sampleRate === undefined &&
-        mergedSource === undefined &&
-        warnings === undefined
-    ) {
-        return undefined
+    if (source !== undefined) {
+        merged.source = mixedSource || missingSource ? 'mixed' : source
+        empty = false
     }
-
-    const merged: QueryQuality = {}
-    if (approximate) merged.approximate = true
-    if (partial) merged.partial = true
-    if (sampled) merged.sampled = true
-    if (sampleRate !== undefined) merged.sampleRate = sampleRate
-    if (mergedSource !== undefined) merged.source = mergedSource
-    if (thresholded) merged.thresholded = true
-    if (warnings !== undefined) merged.warnings = [...warnings.values()]
-    return merged
+    if (warnings !== undefined) {
+        merged.warnings = [...warnings.values()]
+        empty = false
+    }
+    return empty ? undefined : merged
 }

@@ -355,7 +355,7 @@ describe('History', () => {
         expect(execute).toHaveBeenCalledOnce()
         expect(execute.mock.calls[0]![0].time.from).toBe('2026-08-08T00:00:00.000Z')
         expect(partial.meta.quality).toEqual({ source: 'mixed' })
-        expect(partial.meta.freshness).toEqual({ provisionalFrom: '2026-08-08T00:00:00Z' })
+        expect(partial.meta.freshness).toEqual({ provisionalFrom: '2026-08-08T00:00:00.000Z' })
 
         provisional = '2026-08-12T00:00:00Z'
         clock = new Date('2026-08-12T01:00:00Z')

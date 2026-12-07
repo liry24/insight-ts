@@ -1,12 +1,8 @@
+import { insightDiagnostics } from '../diagnostics/catalog.ts'
 import { isMetricAdapter } from './adapter.ts'
-import {
-    invalidConfiguration,
-    isInsightError,
-    metricCollision,
-    type InsightError,
-} from './errors.ts'
+import { invalidConfiguration, isInsightError, type InsightError } from './errors.ts'
 import type { ProviderDefinition } from './schema.ts'
-import { isRecord } from './shared.ts'
+import { isObject, isRecord, prototypeNames } from './shared.ts'
 import type {
     ConfigValidation,
     CreateInsightOptions,
@@ -23,6 +19,7 @@ const identifier = /^[a-z][A-Za-z0-9]*$/
 const providerIdentifier = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/
 /** Client properties a Scope or plugin cannot take. */
 const reservedNames: ReadonlySet<string> = new Set([
+    ...prototypeNames,
     'defineQuery',
     'describe',
     'query',
@@ -33,6 +30,9 @@ const reservedNames: ReadonlySet<string> = new Set([
 ])
 
 type Report = (error: InsightError) => void
+
+/** Any plugin, whatever its controller. */
+type AnyPlugin = InsightPlugin<string, unknown>
 
 export interface ScheduledAdapter extends PluginAdapter {
     readonly providerDefinition: ProviderDefinition
@@ -49,13 +49,13 @@ export interface RuntimeScope {
 }
 
 interface Configured {
-    plugins: InsightPlugin[]
+    plugins: AnyPlugin[]
     scopes: Map<string, RuntimeScope>
 }
 
 export interface ActivePlugin {
-    plugin: InsightPlugin
-    setup: PluginSetup
+    plugin: AnyPlugin
+    setup: PluginSetup<unknown>
 }
 
 export type HookLists = {
@@ -75,20 +75,20 @@ type SetupContext = Omit<PluginContext, 'serve'> & {
 export const validateConfig = (options: CreateInsightOptions): ConfigValidation => {
     const diagnostics: InsightError[] = []
     const report: Report = (error) => diagnostics.push(error)
+    const collect = (check: () => void) => {
+        try {
+            check()
+        } catch (error) {
+            if (!isInsightError(error)) throw error
+            report(error)
+        }
+    }
     const configured = configure(options, report)
     if (diagnostics.length === 0) {
-        const adapters = [...configured.scopes.values()].flatMap((scope) => scope.adapters)
+        const adapters = flattenAdapters(configured.scopes)
         const lookup = new Map<PluginAdapter, ScheduledAdapter>(
             adapters.map((item) => [item, item]),
         )
-        const collect = (check: () => void) => {
-            try {
-                check()
-            } catch (error) {
-                if (!isInsightError(error)) throw error
-                report(error)
-            }
-        }
         for (const plugin of configured.plugins) {
             collect(() => {
                 const [active] = setupPlugins([plugin], {
@@ -101,11 +101,17 @@ export const validateConfig = (options: CreateInsightOptions): ConfigValidation 
                 hookLists([active?.setup.hooks])
             })
         }
-        collect(() => hookLists([options.hooks]))
     }
+    // Hooks are checked even when the rest of the configuration failed.
+    collect(() => hookLists([isObject(options) ? options.hooks : undefined]))
     providerDiagnostics(configured.scopes, report)
     return validation(diagnostics)
 }
+
+/** Every adapter of every Scope, in configuration order. */
+export const flattenAdapters = (
+    scopes: ReadonlyMap<string, RuntimeScope>,
+): ScheduledAdapter[] => [...scopes.values()].flatMap((scope) => scope.adapters)
 
 export const validation = (diagnostics: readonly InsightError[]): ConfigValidation =>
     diagnostics.length === 0 ? { ok: true } : { diagnostics, ok: false }
@@ -143,51 +149,61 @@ export const providerDiagnostics = (
 
 /** Run each plugin's `setup`. `serve` lets one plugin answer an adapter's `auto` and `history` queries. */
 export const setupPlugins = (
-    plugins: readonly InsightPlugin[],
+    plugins: readonly AnyPlugin[],
     context: SetupContext,
 ): ActivePlugin[] => {
     const activePlugins: ActivePlugin[] = []
-    const claimed = new Map<ScheduledAdapter, QueryResolver>()
+    const adapters = Object.freeze([...context.adapters])
     for (const plugin of plugins) {
         let open = true
-        const setup: unknown = plugin.setup(
-            Object.freeze({
-                adapters: context.adapters,
-                execute: context.execute,
-                now: context.now,
-                serve(adapter: PluginAdapter, resolve: QueryResolver) {
-                    if (!open) throw invalidConfiguration('serve is available only during setup')
-                    const scheduled = context.lookup.get(adapter)
-                    if (!scheduled || typeof resolve !== 'function') {
-                        throw invalidConfiguration(
-                            `Plugin "${plugin.name}" served an unknown adapter`,
-                        )
-                    }
-                    if (scheduled.resolver || claimed.has(scheduled)) {
-                        throw invalidConfiguration(
-                            `Adapter "${scheduled.id}" is already served by plugin "${scheduled.resolver?.plugin ?? plugin.name}"`,
-                        )
-                    }
-                    claimed.set(scheduled, resolve)
-                    scheduled.resolver = { plugin: plugin.name, resolve }
-                },
-            }),
-        )
-        open = false
-        if (!isPluginSetup(setup)) {
-            throw invalidConfiguration(
-                `Plugin "${plugin.name}" setup must return { controller?, describe?, hooks? }`,
+        const served: ScheduledAdapter[] = []
+        let setup: PluginSetup<unknown>
+        try {
+            const value: unknown = plugin.setup(
+                Object.freeze({
+                    adapters,
+                    execute: context.execute,
+                    now: context.now,
+                    serve(adapter: PluginAdapter, resolve: QueryResolver) {
+                        if (!open) throw invalidConfiguration('serve is available only during setup')
+                        const scheduled = context.lookup.get(adapter)
+                        if (!scheduled || typeof resolve !== 'function') {
+                            throw invalidConfiguration(
+                                `Plugin "${plugin.name}" served an unknown adapter`,
+                            )
+                        }
+                        if (scheduled.resolver) {
+                            throw invalidConfiguration(
+                                `Adapter "${scheduled.id}" is already served by plugin "${scheduled.resolver.plugin}"`,
+                            )
+                        }
+                        scheduled.resolver = { plugin: plugin.name, resolve }
+                        served.push(scheduled)
+                    },
+                }),
             )
+            if (!isPluginSetup(value)) {
+                throw invalidConfiguration(
+                    `Plugin "${plugin.name}" setup must return { controller?, describe?, hooks? }`,
+                )
+            }
+            setup = value
+        } catch (error) {
+            // A failed setup leaves no resolver behind.
+            for (const scheduled of served) delete scheduled.resolver
+            throw error
+        } finally {
+            open = false
         }
         activePlugins.push({ plugin, setup })
     }
     return activePlugins
 }
 
-const isPluginSetup = (value: unknown): value is PluginSetup =>
-    isRecord(value) &&
+const isPluginSetup = (value: unknown): value is PluginSetup<unknown> =>
+    isObject(value) &&
     (value.describe === undefined || typeof value.describe === 'function') &&
-    (value.hooks === undefined || isRecord(value.hooks))
+    (value.hooks === undefined || isObject(value.hooks))
 
 const hookNames = [
     'afterAdapter',
@@ -198,46 +214,36 @@ const hookNames = [
     'onWarning',
 ] as const satisfies readonly (keyof InsightHooks)[]
 
+const hookNameSet: ReadonlySet<string> = new Set(hookNames)
+
 /** Check hook objects and list each hook's functions in order. */
 export const hookLists = (sources: readonly (InsightHooks | undefined)[]): HookLists => {
-    const lists: HookLists = {
-        afterAdapter: [],
-        afterQuery: [],
-        beforeAdapter: [],
-        beforeQuery: [],
-        onError: [],
-        onWarning: [],
-    }
+    const lists: Record<string, unknown[]> = {}
+    for (const name of hookNames) lists[name] = []
     for (const hooks of sources) {
         if (hooks === undefined) continue
-        if (typeof hooks !== 'object' || hooks === null || Array.isArray(hooks)) {
-            throw invalidConfiguration('hooks must be an object of functions')
-        }
+        if (!isObject(hooks)) throw invalidConfiguration('hooks must be an object of functions')
         for (const name of Object.keys(hooks)) {
-            if (!hookNames.some((known) => known === name)) {
-                throw invalidConfiguration(`Unknown hook "${name}"`)
-            }
+            if (!hookNameSet.has(name)) throw invalidConfiguration(`Unknown hook "${name}"`)
         }
-        add(lists.afterAdapter, 'afterAdapter', hooks.afterAdapter)
-        add(lists.afterQuery, 'afterQuery', hooks.afterQuery)
-        add(lists.beforeAdapter, 'beforeAdapter', hooks.beforeAdapter)
-        add(lists.beforeQuery, 'beforeQuery', hooks.beforeQuery)
-        add(lists.onError, 'onError', hooks.onError)
-        add(lists.onWarning, 'onWarning', hooks.onWarning)
+        for (const name of hookNames) {
+            const hook: unknown = hooks[name]
+            if (hook === undefined) continue
+            if (typeof hook !== 'function') {
+                throw invalidConfiguration(`Hook "${name}" must be a function`)
+            }
+            lists[name]!.push(hook)
+        }
     }
-    return lists
-}
-
-const add = <THook>(list: THook[], name: string, hook: THook | undefined): void => {
-    if (hook === undefined) return
-    if (typeof hook !== 'function') throw invalidConfiguration(`Hook "${name}" must be a function`)
-    list.push(hook)
+    // Every list holds only the functions checked above, under its own hook name.
+    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+    return lists as unknown as HookLists
 }
 
 /** Validate the configuration's structure, reporting every problem found. */
 export const configure = (options: unknown, report: Report): Configured => {
     const scopes = new Map<string, RuntimeScope>()
-    if (!isRecord(options)) {
+    if (!isObject(options)) {
         report(invalidConfiguration('createInsight requires an options object'))
         return { plugins: [], scopes }
     }
@@ -268,14 +274,14 @@ export const configure = (options: unknown, report: Report): Configured => {
     return { plugins: pluginList(options.plugins, report), scopes }
 }
 
-const pluginList = (value: unknown, report: Report): InsightPlugin[] => {
+const pluginList = (value: unknown, report: Report): AnyPlugin[] => {
     if (value === undefined) return []
     if (!Array.isArray(value)) {
         report(invalidConfiguration('plugins must be an array'))
         return []
     }
     const names = new Set<string>()
-    const plugins: InsightPlugin[] = []
+    const plugins: AnyPlugin[] = []
     for (const plugin of value) {
         if (!isPlugin(plugin)) {
             report(invalidConfiguration('Each plugin needs a name and a setup function'))
@@ -295,13 +301,13 @@ const pluginList = (value: unknown, report: Report): InsightPlugin[] => {
     return plugins
 }
 
-const isPlugin = (value: unknown): value is InsightPlugin =>
-    isRecord(value) && typeof value.name === 'string' && typeof value.setup === 'function'
+const isPlugin = (value: unknown): value is AnyPlugin =>
+    isObject(value) && typeof value.name === 'string' && typeof value.setup === 'function'
 
 const isProvider = (value: unknown): value is ProviderDefinition =>
-    isRecord(value) &&
+    isObject(value) &&
     typeof value.id === 'string' &&
-    (value.adapters === undefined || isRecord(value.adapters)) &&
+    (value.adapters === undefined || isObject(value.adapters)) &&
     (value.validate === undefined || typeof value.validate === 'function')
 
 const runtimeScope = (
@@ -352,7 +358,7 @@ const runtimeScope = (
             adapters.push(adapter)
             for (const metric of Object.keys(value.metrics)) {
                 if (owners.has(metric)) {
-                    report(metricCollision(metric, name))
+                    report(insightDiagnostics.INSIGHT_C1004({ metric, scope: name }))
                     continue
                 }
                 owners.set(metric, adapter)

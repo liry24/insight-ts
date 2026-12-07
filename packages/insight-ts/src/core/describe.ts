@@ -1,4 +1,5 @@
 import { compiledDimensionsOf } from './adapter.ts'
+import type { DimensionDefinition, MetricDefinition } from './schema.ts'
 import type { AdapterDescription, InsightDescription } from './types.ts'
 import type { ActivePlugin, RuntimeScope, ScheduledAdapter } from './validate.ts'
 
@@ -22,48 +23,45 @@ export const describeInsight = (
 
 const describeAdapter = (adapter: ScheduledAdapter): AdapterDescription => {
     const { definition } = adapter
-    const metrics: Record<string, AdapterDescription['metrics'][string]> = {}
+    const metrics: Record<string, MetricDefinition> = {}
     for (const [name, metric] of Object.entries(definition.metrics)) {
-        metrics[name] = {
-            ...(metric.aggregation === undefined
-                ? {}
-                : {
-                      aggregation:
-                          typeof metric.aggregation === 'string'
-                              ? metric.aggregation
-                              : { ...metric.aggregation },
-                  }),
-            ...(metric.description === undefined ? {} : { description: metric.description }),
-            ...(metric.sortable === undefined ? {} : { sortable: metric.sortable }),
-            ...(metric.unit === undefined ? {} : { unit: metric.unit }),
+        const { aggregation, description, sortable, unit } = metric
+        const described: MetricDefinition = {}
+        if (aggregation !== undefined) {
+            described.aggregation = typeof aggregation === 'string' ? aggregation : { ...aggregation }
         }
+        if (description !== undefined) described.description = description
+        if (sortable !== undefined) described.sortable = sortable
+        if (unit !== undefined) described.unit = unit
+        metrics[name] = described
     }
     const compiled = compiledDimensionsOf(definition)
-    const dimensions: Record<string, AdapterDescription['dimensions'][string]> = {}
+    const dimensions: Record<string, Required<Omit<DimensionDefinition, 'description'>> & DimensionDefinition> = {}
     for (const [name, input] of Object.entries(definition.dimensions)) {
-        const dimension = compiled[name]!
-        const description = typeof input === 'string' ? undefined : input.description
-        dimensions[name] = {
-            ...(description === undefined ? {} : { description }),
-            nullable: dimension.nullable,
-            operators: [...dimension.operators],
-            type: dimension.type,
+        const { nullable, operators, type } = compiled[name]!
+        const dimension: Required<Omit<DimensionDefinition, 'description'>> & DimensionDefinition = {
+            nullable,
+            operators: [...operators],
+            type,
         }
+        if (typeof input !== 'string' && input.description !== undefined) {
+            dimension.description = input.description
+        }
+        dimensions[name] = dimension
     }
-    const history = definition.history
-    return {
+    const description: { -readonly [K in keyof AdapterDescription]: AdapterDescription[K] } = {
         dimensions,
-        ...(history
-            ? {
-                  history: {
-                      dimensions: [...history.dimensions],
-                      grains: [...history.grains],
-                      metrics: [...history.metrics],
-                      timezone: history.timezone,
-                  },
-              }
-            : {}),
         metrics,
         provider: adapter.provider,
     }
+    const { history } = definition
+    if (history) {
+        description.history = {
+            dimensions: [...history.dimensions],
+            grains: [...history.grains],
+            metrics: [...history.metrics],
+            timezone: history.timezone,
+        }
+    }
+    return description
 }

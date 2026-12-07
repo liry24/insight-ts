@@ -109,7 +109,7 @@ export const graphqlErrors = (payload: unknown): GraphQLErrorShape[] => {
                 : {}),
             ...(typeof item?.message === 'string' ? { message: item.message } : {}),
             ...(Array.isArray(item?.path) &&
-            item.path.every((part) => typeof part === 'string' || typeof part === 'number')
+            item.path.every((part: unknown) => typeof part === 'string' || typeof part === 'number')
                 ? { path: item.path }
                 : {}),
             ...(typeof extensions?.code === 'string' || typeof extensions?.code === 'number'

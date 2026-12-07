@@ -568,7 +568,7 @@ describe('hooks', () => {
         })
     })
 
-    it('reports validation and Provider failures to onError, and hook exceptions fail the query', async () => {
+    it('reports validation and Provider failures to onError, and only before-hook exceptions fail the query', async () => {
         const onError = vi.fn<NonNullable<InsightHooks['onError']>>()
         const failure = new Error('down')
         const insight = createInsight({
@@ -581,22 +581,40 @@ describe('hooks', () => {
             ],
         })
         const hookFailure = new Error('hook failed')
-        const strict = createInsight({
-            hooks: {
-                afterQuery: () => {
-                    throw hookFailure
-                },
-            },
+        const throwing = () => {
+            throw hookFailure
+        }
+        const observed = createInsight({
+            hooks: { afterAdapter: throwing, afterQuery: throwing, onError: throwing },
             providers: [usageProvider(() => ({ aggregate: { spent: 1 } }))],
         })
-
-        // @ts-expect-error invalid queries are rejected by the types too
-        await expect(insight.query({ select: { missing: true }, time })).rejects.toMatchObject({
-            code: 'INSIGHT_Q2002',
+        const guarded = createInsight({
+            hooks: { beforeQuery: throwing },
+            providers: [usageProvider(() => ({ aggregate: { spent: 1 } }))],
         })
-        await expect(insight.query(spent('down'))).rejects.toBe(failure)
-        await expect(strict.query(spent('acme'))).rejects.toBe(hookFailure)
+        const reportError = vi.fn<(error: unknown) => void>()
+        vi.stubGlobal('reportError', reportError)
 
+        try {
+            // @ts-expect-error invalid queries are rejected by the types too
+            await expect(insight.query({ select: { missing: true }, time })).rejects.toMatchObject({
+                code: 'INSIGHT_Q2002',
+            })
+            await expect(insight.query(spent('down'))).rejects.toBe(failure)
+            await expect(observed.query(spent('acme'))).resolves.toMatchObject({
+                aggregate: { spent: 1 },
+            })
+            await expect(
+                observed.query(spent('acme'), { throw: false }),
+            ).resolves.toMatchObject({ ok: true })
+            await expect(guarded.query(spent('acme'))).rejects.toBe(hookFailure)
+        } finally {
+            vi.unstubAllGlobals()
+        }
+
+        // Each observed query reports its `afterAdapter` and `afterQuery` exceptions.
+        expect(reportError).toHaveBeenCalledTimes(4)
+        expect(reportError).toHaveBeenCalledWith(hookFailure)
         expect(onError).toHaveBeenCalledTimes(2)
         expect(onError.mock.calls[0]?.[0]).toEqual({
             error: expect.objectContaining({ code: 'INSIGHT_Q2002' }),

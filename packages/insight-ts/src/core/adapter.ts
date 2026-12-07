@@ -5,8 +5,11 @@ import {
     requireRecord,
     unsupportedDimension,
 } from './errors.ts'
+import { defaultOperators, isDimensionValueType, isWhereOperator } from './operators.ts'
+import { isQuality } from './quality.ts'
 import type {
     AdapterExecutionContext,
+    AdapterExecutionResult,
     Awaitable,
     CanonicalWhere,
     DimensionDefinitions,
@@ -23,9 +26,14 @@ import type {
     NormalizedMetricQuery,
     WhereOperator,
 } from './schema.ts'
-import { compareStrings, isRecord } from './shared.ts'
-import { normalizeTimestamp } from './time.ts'
-import { isTimeZone } from './zoned.ts'
+import { compareStrings, isObject, isRecord, prototypeNames } from './shared.ts'
+import {
+    isNormalizedUtcIso,
+    isRepresentableTime,
+    isValidCalendarDate,
+    parseTimestamp,
+} from './time.ts'
+import { normalizeTimeZone } from './zoned.ts'
 
 /** What History captures for one Metric adapter. Only additive Metrics and their ratios are stored. */
 export interface MetricHistoryOptions {
@@ -63,15 +71,19 @@ export interface MetricAdapterOptions<
     metrics: TMetrics
 }
 
-export interface CompiledDimension {
+interface CompiledDimension {
     nullable: boolean
     operators: ReadonlySet<WhereOperator>
     type: DimensionValueType
 }
 
-export type CompiledDimensions = Readonly<Record<string, CompiledDimension>>
+type CompiledDimensions = Readonly<Record<string, CompiledDimension>>
 
 const compiled = new WeakMap<object, CompiledDimensions>()
+const checked = new WeakSet<object>()
+
+/** Dimension names `where` reserves for combining filters. */
+const filterCombinators: ReadonlySet<string> = new Set(['AND', 'NOT', 'OR'])
 
 /**
  * Define a Metric adapter. Each Metric and dimension key becomes a typed `select` and `groupBy`
@@ -83,35 +95,50 @@ export const defineMetricAdapter = <
 >(
     options: MetricAdapterOptions<TMetrics, TDimensions>,
 ): MetricAdapterDefinition<TMetrics, TDimensions> => {
+    const input: unknown = options
+    if (
+        !isObject(input) ||
+        !isRecord(input.metrics) ||
+        typeof input.execute !== 'function' ||
+        (input.dimensions !== undefined && !isRecord(input.dimensions))
+    ) {
+        throw invalidConfiguration(
+            'defineMetricAdapter requires metrics, an execute function, and optional dimensions',
+        )
+    }
     validateMetricDefinitions(options.metrics)
     // `dimensions` defaults to no dimensions, which is what `Record<never, never>` describes.
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
     const dimensions = (options.dimensions ?? {}) as TDimensions
-    const compiledDimensions = compileDimensions(dimensions)
+    const compiledDimensions = compileDimensions(dimensions, options.metrics)
     const history =
         options.history === false
             ? undefined
             : historyCapability(options.metrics, dimensions, options.history ?? {})
+    const execute = options.execute
     const adapter: MetricAdapterDefinition<TMetrics, TDimensions> = {
         dimensions,
         async execute(query, context) {
-            const output = await options.execute(query, context)
-            return {
-                data: metricData(query, output, compiledDimensions, context.provider),
-                ...(output.meta ? { meta: output.meta } : {}),
-                ...(output.quality ? { quality: output.quality } : {}),
+            const output: MetricAdapterOutput | undefined = await execute(query, context)
+            if (!isRecord(output)) {
+                throw malformed(context.provider, 'Adapter output must be a plain object')
             }
+            return resultOf(query, output, output, compiledDimensions, context.provider)
         },
         ...(history ? { history } : {}),
         metricAdapter: true,
         metrics: options.metrics,
     }
     compiled.set(adapter, compiledDimensions)
+    checked.add(adapter)
     return adapter
 }
 
+/** Whether `defineMetricAdapter` built the adapter, so it already checks every value it returns. */
+export const isCheckedAdapter = (adapter: MetricAdapterDefinition): boolean => checked.has(adapter)
+
 export const isMetricAdapter = (value: unknown): value is MetricAdapterDefinition =>
-    isRecord(value) &&
+    isObject(value) &&
     value.metricAdapter === true &&
     isRecord(value.metrics) &&
     isRecord(value.dimensions) &&
@@ -120,25 +147,39 @@ export const isMetricAdapter = (value: unknown): value is MetricAdapterDefinitio
 export const compiledDimensionsOf = (adapter: MetricAdapterDefinition): CompiledDimensions => {
     let value = compiled.get(adapter)
     if (!value) {
-        value = compileDimensions(adapter.dimensions)
+        value = compileDimensions(adapter.dimensions, adapter.metrics)
         compiled.set(adapter, value)
     }
     return value
 }
 
-const compileDimensions = (definitions: DimensionDefinitions): CompiledDimensions => {
+const compileDimensions = (
+    definitions: DimensionDefinitions,
+    metrics: MetricDefinitions,
+): CompiledDimensions => {
     const result: Record<string, CompiledDimension> = {}
     for (const [field, definition] of Object.entries(definitions)) {
-        if (field === '__proto__')
-            throw invalidConfiguration('Dimension "__proto__" is not allowed')
-        const type = typeof definition === 'string' ? definition : definition.type
+        if (prototypeNames.has(field) || filterCombinators.has(field)) {
+            throw invalidConfiguration(`Dimension "${field}" is a reserved name`)
+        }
+        if (Object.hasOwn(metrics, field)) {
+            throw invalidConfiguration(`"${field}" cannot be both a Metric and a dimension`)
+        }
+        const input: unknown = definition
+        const type = typeof input === 'string' ? input : isObject(input) ? input.type : undefined
+        if (!isDimensionValueType(type)) {
+            throw invalidConfiguration(
+                `Dimension "${field}" type must be boolean, date, datetime, number, or string`,
+            )
+        }
+        const listed = isObject(input) ? input.operators : undefined
+        let operators: readonly WhereOperator[]
+        if (listed === undefined) operators = defaultOperators(type)
+        else if (Array.isArray(listed) && listed.every(isWhereOperator)) operators = listed
+        else throw invalidConfiguration(`Dimension "${field}" lists an unknown where operator`)
         result[field] = {
-            nullable: typeof definition !== 'string' && definition.nullable === true,
-            operators: new Set(
-                typeof definition === 'string' || !definition.operators
-                    ? defaultOperators(type)
-                    : definition.operators,
-            ),
+            nullable: isObject(input) && input.nullable === true,
+            operators: new Set(operators),
             type,
         }
     }
@@ -147,7 +188,12 @@ const compileDimensions = (definitions: DimensionDefinitions): CompiledDimension
 
 const validateMetricDefinitions = (definitions: MetricDefinitions): void => {
     for (const [metric, definition] of Object.entries(definitions)) {
-        if (metric === '__proto__') throw invalidConfiguration('Metric "__proto__" is not allowed')
+        if (prototypeNames.has(metric)) {
+            throw invalidConfiguration(`Metric "${metric}" is a reserved name`)
+        }
+        if (!isRecord(definition)) {
+            throw invalidConfiguration(`Metric "${metric}" must be an object`)
+        }
         const aggregation = definition.aggregation
         if (!aggregation || typeof aggregation !== 'object') continue
         if (
@@ -164,6 +210,29 @@ const validateMetricDefinitions = (definitions: MetricDefinitions): void => {
             throw invalidConfiguration(`Metric "${metric}" ratio inputs must be declared metrics`)
         }
     }
+    rejectRatioCycles(definitions)
+}
+
+/** Ratios form a graph over Metrics; a Metric that reaches itself through it has no value. */
+const rejectRatioCycles = (definitions: MetricDefinitions): void => {
+    const done = new Set<string>()
+    const visit = (metric: string, path: Set<string>): void => {
+        if (done.has(metric)) return
+        if (path.has(metric)) {
+            throw invalidConfiguration(
+                `Metric "${metric}" is a ratio that depends on itself: ${[...path, metric].join(' -> ')}`,
+            )
+        }
+        const aggregation = definitions[metric]!.aggregation
+        if (typeof aggregation === 'object' && aggregation.kind === 'ratio') {
+            path.add(metric)
+            visit(aggregation.numerator, path)
+            visit(aggregation.denominator, path)
+            path.delete(metric)
+        }
+        done.add(metric)
+    }
+    for (const metric of Object.keys(definitions)) visit(metric, new Set())
 }
 
 /**
@@ -179,6 +248,7 @@ export const additiveInputs = (
         ? definitions[metric]!.aggregation
         : undefined
     if (aggregation === 'sum' || aggregation === 'count') return [metric]
+    // `seen` guards adapters that were not built by `defineMetricAdapter`, which rejects cycles.
     if (typeof aggregation !== 'object' || aggregation.kind !== 'ratio' || seen.has(metric)) {
         return undefined
     }
@@ -186,6 +256,21 @@ export const additiveInputs = (
     const numerator = additiveInputs(definitions, aggregation.numerator, next)
     const denominator = additiveInputs(definitions, aggregation.denominator, next)
     return numerator && denominator ? [...numerator, ...denominator] : undefined
+}
+
+/**
+ * The History grains a list names, finest last and without duplicates, or `undefined` when it is
+ * not a non-empty list of `day` and `hour`.
+ */
+export const normalizeHistoryGrains = (value: unknown): readonly HistoryGrain[] | undefined => {
+    if (
+        !Array.isArray(value) ||
+        value.length === 0 ||
+        !value.every((grain) => grain === 'day' || grain === 'hour')
+    ) {
+        return undefined
+    }
+    return (['day', 'hour'] as const).filter((grain) => value.includes(grain))
 }
 
 /**
@@ -198,17 +283,17 @@ const historyCapability = (
     dimensionDefinitions: DimensionDefinitions,
     options: MetricHistoryOptions,
 ): HistoryCapability | undefined => {
-    const grains = options.grains ?? ['day']
-    const timezone = options.timezone ?? 'UTC'
-    if (
-        !Array.isArray(grains) ||
-        grains.length === 0 ||
-        grains.some((grain) => grain !== 'day' && grain !== 'hour')
-    ) {
+    if (!isRecord(options)) throw invalidConfiguration('Metric History options must be an object')
+    const grains = normalizeHistoryGrains(options.grains ?? ['day'])
+    if (!grains) {
         throw invalidConfiguration('Metric History grains must list "day", "hour", or both')
     }
-    if (!isTimeZone(timezone)) {
-        throw invalidConfiguration(`Invalid Metric History timezone "${timezone}"`)
+    const timezone =
+        typeof options.timezone === 'string' || options.timezone === undefined
+            ? normalizeTimeZone(options.timezone ?? 'UTC')
+            : undefined
+    if (timezone === undefined) {
+        throw invalidConfiguration(`Invalid Metric History timezone "${String(options.timezone)}"`)
     }
     const metrics =
         options.metrics ??
@@ -227,39 +312,8 @@ const historyCapability = (
             throw invalidConfiguration(`Unknown History dimension "${dimension}"`)
         }
     }
-    return { dimensions, grains: [...new Set(grains)], metrics, timezone }
+    return { dimensions, grains, metrics, timezone }
 }
-
-export const defaultOperators = (type: DimensionValueType): readonly WhereOperator[] => [
-    'eq',
-    'ne',
-    'in',
-    'notIn',
-    'isNull',
-    'isNotNull',
-    ...(type === 'string' ? (['contains', 'notContains', 'matches'] as const) : []),
-    ...(type === 'number' || type === 'date' || type === 'datetime'
-        ? (['gt', 'gte', 'lt', 'lte'] as const)
-        : []),
-]
-
-const whereOperators: ReadonlySet<string> = new Set<WhereOperator>([
-    'eq',
-    'ne',
-    'gt',
-    'gte',
-    'lt',
-    'lte',
-    'in',
-    'notIn',
-    'contains',
-    'notContains',
-    'matches',
-    'isNull',
-    'isNotNull',
-])
-
-const isWhereOperator = (value: string): value is WhereOperator => whereOperators.has(value)
 
 /** Canonicalize `where`: sorted fields and operators, flattened AND/OR, one filter tree. */
 export const normalizeWhere = (
@@ -268,8 +322,9 @@ export const normalizeWhere = (
 ): CanonicalWhere | undefined => {
     const where = requireRecord(input, 'where')
     const filters: CanonicalWhere[] = []
-    for (const field of Object.keys(where).toSorted(compareStrings)) {
+    for (const field of Object.keys(where).sort(compareStrings)) {
         const value = where[field]
+        if (value === undefined) continue
         if (field === 'AND' || field === 'OR') {
             if (!Array.isArray(value) || value.length === 0) {
                 throw invalidQuery(`where.${field} must be a non-empty array`)
@@ -312,12 +367,16 @@ const fieldFiltersInto = (
         push('eq', input)
         return
     }
-    for (const name of Object.keys(input).toSorted(compareStrings)) {
+    let count = 0
+    for (const name of Object.keys(input).sort(compareStrings)) {
+        if (input[name] === undefined) continue
         if (!isWhereOperator(name) || !dimension.operators.has(name)) {
             throw invalidQuery(`where field "${field}" does not support operator "${name}"`)
         }
         push(name, input[name])
+        count += 1
     }
+    if (count === 0) throw invalidQuery(`where field "${field}" needs at least one operator`)
 }
 
 const operatorValue = (
@@ -345,15 +404,34 @@ const operatorValue = (
     return value
 }
 
+const datePattern = /^(\d{4})-(\d{2})-(\d{2})$/
+
+/** A `YYYY-MM-DD` date that exists in the Gregorian calendar. */
+const isCalendarDate = (value: string): boolean => {
+    const match = datePattern.exec(value)
+    return (
+        match !== null &&
+        isValidCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]))
+    )
+}
+
 const valueMatches = (
     value: unknown,
     type: DimensionValueType,
-): value is Exclude<DimensionValue, null> =>
-    type === 'boolean'
-        ? typeof value === 'boolean'
-        : type === 'number'
-          ? typeof value === 'number' && Number.isFinite(value)
-          : typeof value === 'string'
+): value is Exclude<DimensionValue, null> => {
+    switch (type) {
+        case 'boolean':
+            return typeof value === 'boolean'
+        case 'number':
+            return typeof value === 'number' && Number.isFinite(value)
+        case 'date':
+            return typeof value === 'string' && isCalendarDate(value)
+        case 'datetime':
+            return parseTimestamp(value) !== undefined
+        default:
+            return typeof value === 'string'
+    }
+}
 
 const combine = (
     operator: 'and' | 'or',
@@ -367,77 +445,143 @@ const combine = (
     }
     if (flat.length === 0) throw invalidQuery(`where ${operator.toUpperCase()} cannot be empty`)
     if (flat.length === 1) return flat[0]!
-    return {
-        filters: flat
-            .map((filter) => ({ filter, key: JSON.stringify(filter) }))
-            .toSorted((left, right) => compareStrings(left.key, right.key))
-            .map((entry) => entry.filter),
-        operator,
+    const keyed = flat.map((filter) => ({ filter, key: JSON.stringify(filter) }))
+    keyed.sort((left, right) => compareStrings(left.key, right.key))
+    return { filters: keyed.map((entry) => entry.filter), operator }
+}
+
+/**
+ * Check a result that did not come from a `defineMetricAdapter` wrapper, such as a plugin's answer,
+ * and keep what the query includes.
+ */
+export const checkedResult = (
+    adapter: MetricAdapterDefinition,
+    query: NormalizedMetricQuery,
+    value: unknown,
+    provider: string,
+): AdapterExecutionResult => {
+    if (!isRecord(value) || !isRecord(value.data)) {
+        throw malformed(provider, 'An execution result must be a plain object with data')
     }
+    return resultOf(query, value.data, value, compiledDimensionsOf(adapter), provider)
+}
+
+const resultOf = (
+    query: NormalizedMetricQuery,
+    data: Record<string, unknown>,
+    output: Record<string, unknown>,
+    dimensions: CompiledDimensions,
+    provider: string,
+): AdapterExecutionResult => {
+    const result: AdapterExecutionResult = { data: metricData(query, data, dimensions, provider) }
+    const { meta, quality } = output
+    if (meta !== undefined) {
+        if (!isRecord(meta)) throw malformed(provider, 'Adapter meta must be an object')
+        result.meta = meta
+    }
+    if (quality !== undefined) {
+        if (!isQuality(quality)) throw malformed(provider, 'Adapter quality is malformed')
+        result.quality = quality
+    }
+    return result
 }
 
 /** Keep what the query includes and check every value the adapter returned. */
 const metricData = (
     query: NormalizedMetricQuery,
-    output: MetricAdapterOutput,
+    output: Record<string, unknown>,
     dimensions: CompiledDimensions,
     provider: string,
 ): MetricData => {
     const data: { aggregate?: MetricValues; rows?: readonly MetricRow[] } = {}
     if (query.include.aggregate) {
-        data.aggregate = selectedValues(query.metrics, output.aggregate ?? {}, provider)
+        const aggregate = output.aggregate ?? {}
+        if (!isRecord(aggregate)) throw malformed(provider, 'Adapter aggregate must be an object')
+        data.aggregate = selectedValues(query.metrics, aggregate, provider)
     }
     if (query.include.rows) {
         const input = output.rows ?? []
+        if (!Array.isArray(input)) throw malformed(provider, 'Adapter rows must be an array')
         const count = query.limit === undefined ? input.length : Math.min(input.length, query.limit)
-        const rows: MetricRow[] = []
+        const rows = new Array<MetricRow>(count)
+        const selected =
+            query.dimensions.length === 0
+                ? undefined
+                : query.dimensions.map((field) => [field, dimensions[field]!] as const)
+        const grained = query.grain !== undefined
+        let lastRawTime: unknown
+        let lastTime = ''
         for (let index = 0; index < count; index += 1) {
-            const row = input[index]!
-            if (query.grain !== undefined && row.time === undefined) {
-                throw malformed(provider, 'Metric rows require time when the query has a grain')
+            const row: unknown = input[index]
+            if (!isRecord(row) || !isRecord(row.metrics)) {
+                throw malformed(provider, 'Metric rows must be objects with metrics')
             }
-            rows.push({
-                ...(query.dimensions.length > 0
-                    ? { dimensions: rowDimensions(query.dimensions, row, dimensions, provider) }
-                    : {}),
-                metrics: selectedValues(query.metrics, row.metrics, provider),
-                ...(query.grain !== undefined && row.time !== undefined
-                    ? { time: normalizeTimestamp(row.time, 'Metric row time') }
-                    : {}),
-            })
+            const metrics = selectedValues(query.metrics, row.metrics, provider)
+            const values = selected && rowDimensions(selected, row, provider)
+            if (!grained) {
+                rows[index] = values ? { dimensions: values, metrics } : { metrics }
+                continue
+            }
+            const raw = row.time
+            if (raw !== lastRawTime || lastTime === '') {
+                lastTime = rowTime(raw, provider)
+                lastRawTime = raw
+            }
+            rows[index] = values
+                ? { dimensions: values, metrics, time: lastTime }
+                : { metrics, time: lastTime }
         }
         data.rows = rows
     }
     return data
 }
 
+const rowTime = (value: unknown, provider: string): string => {
+    if (typeof value === 'string' && isNormalizedUtcIso(value)) return value
+    const time = parseTimestamp(value)
+    if (time === undefined || !isRepresentableTime(time)) {
+        throw malformed(
+            provider,
+            'Metric rows require an RFC 3339 time with an offset when the query has a grain',
+        )
+    }
+    return new Date(time).toISOString()
+}
+
 const rowDimensions = (
-    selected: readonly string[],
-    row: MetricRow,
-    dimensions: CompiledDimensions,
+    selected: readonly (readonly [string, CompiledDimension])[],
+    row: Record<string, unknown>,
     provider: string,
 ): Readonly<Record<string, DimensionValue>> => {
+    const source = row.dimensions
+    if (source !== undefined && !isRecord(source)) {
+        throw malformed(provider, 'Metric row dimensions must be an object')
+    }
     const values: Record<string, DimensionValue> = {}
-    for (const field of selected) {
-        const value = row.dimensions?.[field] ?? null
-        const dimension = dimensions[field]!
-        if (value === null ? !dimension.nullable : !valueMatches(value, dimension.type)) {
+    for (let index = 0; index < selected.length; index += 1) {
+        const [field, dimension] = selected[index]!
+        const value: unknown = source && Object.hasOwn(source, field) ? source[field] : null
+        if (
+            value === null || value === undefined
+                ? !dimension.nullable
+                : !valueMatches(value, dimension.type)
+        ) {
             throw malformed(provider, `Dimension "${field}" has an invalid row value`)
         }
-        values[field] = value
+        values[field] = (value ?? null) as DimensionValue
     }
     return values
 }
 
 const selectedValues = (
     metrics: readonly string[],
-    values: MetricValues,
+    values: Record<string, unknown>,
     provider: string,
 ): MetricValues => {
     const selected: Record<string, number | null> = {}
     for (let index = 0; index < metrics.length; index += 1) {
         const metric = metrics[index]!
-        const value = values[metric]
+        const value = Object.hasOwn(values, metric) ? values[metric] : undefined
         if (value !== null && (typeof value !== 'number' || !Number.isFinite(value))) {
             throw malformed(provider, `Metric "${metric}" must be finite or null`)
         }

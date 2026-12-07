@@ -4,7 +4,8 @@
  */
 import { Diagnostic } from 'nostics'
 
-import { docsOf, warningFixes } from './catalog.ts'
+import { insightDiagnostics } from './catalog.ts'
+import { isWarningCode } from './fixes.ts'
 
 export { Diagnostic, formatDiagnostic } from 'nostics'
 export {
@@ -16,12 +17,10 @@ export {
     type ProviderFailure,
 } from './catalog.ts'
 
-const isWarningCode = (code: string): code is keyof typeof warningFixes =>
-    Object.hasOwn(warningFixes, code)
-
 /**
- * A diagnostic for a `meta.quality.warnings` entry, with the catalog's `fix` and `docs` for an
- * Insight code. It is built, not reported: pass it to `formatDiagnostic` or a logger.
+ * A diagnostic for a `meta.quality.warnings` entry. A built-in `INSIGHT_W6xxx` code is the
+ * catalog's own diagnostic, so its `.is` check holds; any other code gets a plain `Diagnostic`. It
+ * is built, not reported: pass it to `formatDiagnostic` or a logger.
  *
  * @example
  * ```ts
@@ -32,10 +31,6 @@ export const warningDiagnostic = (warning: {
     readonly code: string
     readonly message: string
 }): Diagnostic =>
-    new Diagnostic({
-        code: warning.code,
-        ...(isWarningCode(warning.code)
-            ? { docs: docsOf(warning.code), fix: warningFixes[warning.code] }
-            : {}),
-        why: warning.message,
-    })
+    isWarningCode(warning.code)
+        ? insightDiagnostics[warning.code]({ message: warning.message })
+        : new Diagnostic({ code: warning.code, why: warning.message })
