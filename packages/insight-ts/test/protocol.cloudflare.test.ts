@@ -925,7 +925,7 @@ describe('Cloudflare audit regressions', () => {
             time: '2026-07-13T00:00:00.000Z',
         })
         expect(statements).toEqual([
-            expect.stringContaining('SELECT toStartOfWeek(timestamp, 1) AS time'),
+            expect.stringContaining('SELECT toStartOfWeek(timestamp) AS time'),
             expect.stringContaining("blob1 = 'a\\\\b'''"),
         ])
         await expect(
