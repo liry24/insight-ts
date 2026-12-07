@@ -371,7 +371,8 @@ const report = (
     }
     const input = rows ?? []
     // A caller's own limit is not a truncation; the Provider's row cap is.
-    const truncated = request.nativeLimit === maximumRows && input.length === maximumRows
+    const capped = request.rollup || query.limit === undefined || query.limit > maximumRows
+    const truncated = capped && request.nativeLimit === maximumRows && input.length === maximumRows
     const warnings: Warning[] = requestErrors.map((error) => partialError('GraphQL', error))
     if (truncated) {
         warnings.push({
