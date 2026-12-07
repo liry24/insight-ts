@@ -459,15 +459,15 @@ export type QueryOutcome<TResult extends { readonly meta: QueryMeta }> =
     | { readonly error: InsightError; readonly ok: false }
 
 /** `throw: false` resolves an outcome; `true`, `undefined`, or no option resolves the result. */
-type Resolved<TResult extends { readonly meta: QueryMeta }, TOptions> = TOptions extends {
-    readonly throw: infer TThrow
-}
-    ? [TThrow] extends [false]
-        ? QueryOutcome<TResult>
-        : [TThrow] extends [true | undefined]
-          ? TResult
-          : QueryOutcome<TResult> | TResult
-    : TResult
+type Resolved<TResult extends { readonly meta: QueryMeta }, TOptions> = TOptions extends unknown
+    ? 'throw' extends keyof TOptions
+        ? [TOptions['throw']] extends [false]
+            ? QueryOutcome<TResult>
+            : false extends TOptions['throw']
+              ? QueryOutcome<TResult> | TResult
+              : TResult
+        : TResult
+    : never
 
 /** The query methods of one Scope: `insight` itself, or `insight.scopes.<name>`. */
 export interface ScopeClient<TAdapters> {
