@@ -12,7 +12,7 @@
         "build:sdk": "bun --filter insight-ts build",
         "bench": "bun --filter insight-ts bench",
         "bundle:size": "bun --filter insight-ts bundle:size",
-        "check": "bun run format:check && bun run build:sdk && bun run lint && bun run workspace:check && bun run unused && bun run typecheck && bun run test && bun run build:docs && bun run test:consumers",
+        "check": "bun run format:check && bun run build:sdk && bun run lint && bun run workspace:check && bun run unused && bun run typecheck && bun run typecheck:dist && bun run test && bun run build:docs && bun run test:consumers",
         "deps:update": "taze",
         "docs:dev": "bun run --filter insight-ts-docs dev",
         "format": "oxfmt . --write",
@@ -23,6 +23,7 @@
         "test": "bun --filter insight-ts test",
         "test:consumers": "bun packages/insight-ts/scripts/test-consumers.ts",
         "typecheck": "bun --filter insight-ts typecheck",
+        "typecheck:dist": "bun --filter insight-ts typecheck:dist",
         "unused": "knip && knip --production",
         "workspace:check": "sherif"
     },
