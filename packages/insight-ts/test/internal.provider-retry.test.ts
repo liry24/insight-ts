@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { isProviderError } from '../src/core/index.ts'
 import { fetchWithRetry } from '../src/providers/shared/fetch-with-retry.ts'
+import { checkToken, postRequest, readJson } from '../src/providers/shared/http.ts'
 
 type TestFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 
@@ -189,7 +190,24 @@ describe('provider read retries', () => {
         expect(sleep).toHaveBeenCalledTimes(2)
     })
 
-    it.each([400, 401])('does not retry permanent %s responses', async (status) => {
+    it('falls back to backoff for an empty Retry-After and to two retries for an invalid count', async () => {
+        const fetcher = vi.fn<TestFetch>(
+            async () => new Response(null, { headers: { 'retry-after': '' }, status: 429 }),
+        )
+        const sleep = vi.fn<(milliseconds: number) => Promise<void>>(async () => {})
+
+        const response = await fetchWithRetry(fetcher, 'https://provider.test/read', undefined, {
+            random: () => 0,
+            retries: Number.NaN,
+            sleep,
+        })
+
+        expect(response.status).toBe(429)
+        expect(fetcher).toHaveBeenCalledTimes(3)
+        expect(sleep.mock.calls).toEqual([[125], [250]])
+    })
+
+    it.each([400, 401, 403])('does not retry permanent %s responses', async (status) => {
         const fetcher = vi.fn<TestFetch>(async () => new Response(null, { status }))
         const sleep = vi.fn<(milliseconds: number) => Promise<void>>(async () => {})
 
@@ -200,5 +218,54 @@ describe('provider read retries', () => {
         expect(response.status).toBe(status)
         expect(fetcher).toHaveBeenCalledOnce()
         expect(sleep).not.toHaveBeenCalled()
+    })
+})
+
+const request = (fetcher: TestFetch) =>
+    postRequest(fetcher, 'https://provider.test/query', {
+        body: { query: 'q' },
+        product: 'Test API',
+        provider: 'test',
+        token: 'token',
+    })
+
+describe('provider JSON requests', () => {
+    it.each([
+        [401, '<html>Unauthorized</html>'],
+        [403, ''],
+        [429, 'Too Many Requests'],
+        [500, '<html>Internal error</html>'],
+    ])('reads a %s error body that is not JSON as no payload', async (status, body) => {
+        await expect(
+            readJson(new Response(body, { status }), 'test', 'Test API'),
+        ).resolves.toBeUndefined()
+    })
+
+    it('reports a successful response with an invalid or empty body as a malformed answer', async () => {
+        const fetcher = vi.fn<TestFetch>(async () => new Response('<html>OK</html>'))
+
+        await expect(readJson(new Response(''), 'test', 'Test API')).rejects.toMatchObject({
+            code: 'INSIGHT_P5001',
+        })
+        await expect(request(fetcher)).rejects.toMatchObject({
+            code: 'INSIGHT_P5001',
+            message: expect.stringContaining('Test API returned invalid JSON'),
+            status: 200,
+        })
+    })
+
+    it('sends one JSON POST with the bearer token', async () => {
+        const fetcher = vi.fn<TestFetch>(async () => Response.json({ ok: true }))
+
+        await expect(request(fetcher)).resolves.toMatchObject({ payload: { ok: true } })
+
+        const init = fetcher.mock.calls[0]?.[1]
+        const headers = new Headers(init?.headers)
+        expect(init).toMatchObject({ body: '{"query":"q"}', method: 'POST' })
+        expect(headers.get('authorization')).toBe('Bearer token')
+        expect(headers.get('content-type')).toBe('application/json')
+        expect(() => checkToken('a b', 'Test API')).toThrow(
+            expect.objectContaining({ code: 'INSIGHT_C1002' }),
+        )
     })
 })

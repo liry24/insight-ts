@@ -884,3 +884,177 @@ const webDay = (date: string, count: number) => ({
     dimensions: { time: date },
     sum: { visits: count - 1 },
 })
+
+const analyticsEngine = (fetcher: Fetch, clock = now) =>
+    createInsight({
+        now: clock,
+        providers: [
+            cloudflareAnalyticsEngine({
+                accountId: 'account',
+                apiToken: 'token',
+                dataset: 'events',
+                fetch: fetcher,
+            }),
+        ],
+    })
+
+const sql = (init: RequestInit | undefined): string =>
+    typeof init?.body === 'string' ? init.body : ''
+
+describe('Cloudflare audit regressions', () => {
+    it('buckets Analytics Engine weeks from Monday and escapes or rejects filter text', async () => {
+        const statements: string[] = []
+        const fetcher = vi.fn<Fetch>(async (_input, init) => {
+            statements.push(sql(init))
+            return Response.json({
+                data: sql(init).includes('GROUP BY time')
+                    ? [{ events: 2, sampleInterval: 1, time: '2026-07-13 00:00:00' }]
+                    : [{ events: 2, sampleInterval: 1 }],
+            })
+        })
+        const insight = analyticsEngine(fetcher)
+
+        const weekly = await insight.query({
+            select: { events: true },
+            time: { from: '2026-07-13T00:00:00Z', grain: 'week', to: '2026-07-27T00:00:00Z' },
+        })
+        await insight.query({ select: { events: true }, time: range, where: { name: "a\\b'" } })
+
+        expect(weekly.rows[0]).toEqual({
+            metrics: { events: 2 },
+            time: '2026-07-13T00:00:00.000Z',
+        })
+        expect(statements).toEqual([
+            expect.stringContaining('SELECT toStartOfWeek(timestamp, 1) AS time'),
+            expect.stringContaining("blob1 = 'a\\\\b'''"),
+        ])
+        await expect(
+            insight.query({ select: { events: true }, time: range, where: { name: 'a\0b' } }),
+        ).rejects.toMatchObject({ code: 'INSIGHT_Q2001' })
+        expect(fetcher).toHaveBeenCalledTimes(2)
+    })
+
+    it('marks Analytics Engine rows past the Provider cap as partial and keeps the aggregate exact', async () => {
+        const fetcher = vi.fn<Fetch>(async (_input, init) =>
+            Response.json({
+                data: sql(init).includes('GROUP BY blob1')
+                    ? Array.from({ length: 10_001 }, (_, index) => ({
+                          events: 1,
+                          name: `event-${index}`,
+                          sampleInterval: 1,
+                      }))
+                    : [{ events: 12_345, sampleInterval: 1 }],
+            }),
+        )
+        const insight = analyticsEngine(fetcher)
+
+        const result = await insight.query({
+            groupBy: { name: true },
+            include: { aggregate: true, rows: true },
+            select: { events: true },
+            time: range,
+        })
+
+        expect(result.rows).toHaveLength(10_000)
+        expect(result.aggregate).toEqual({ events: 12_345 })
+        expect(result.meta.quality).toMatchObject({
+            partial: true,
+            warnings: [expect.objectContaining({ code: 'INSIGHT_W6002' })],
+        })
+        expect(fetcher).toHaveBeenCalledTimes(2)
+    })
+
+    it('clamps the Analytics Engine retention to the month end', async () => {
+        const fetcher = vi.fn<Fetch>(async () =>
+            Response.json({ data: [{ events: 1, sampleInterval: 1 }] }),
+        )
+        // Three months before May 31 is February 28, not a rolled-over March 3.
+        const insight = analyticsEngine(fetcher, () => new Date('2026-05-31T00:00:00.000Z'))
+
+        await insight.query({
+            select: { events: true },
+            time: { from: '2026-03-01T00:00:00Z', to: '2026-03-02T00:00:00Z' },
+        })
+        await expect(
+            insight.query({
+                select: { events: true },
+                time: { from: '2026-02-27T00:00:00Z', to: '2026-02-28T00:00:00Z' },
+            }),
+        ).rejects.toMatchObject({ code: 'INSIGHT_Q2004' })
+        expect(fetcher).toHaveBeenCalledOnce()
+    })
+
+    it('keeps an empty Web Analytics referer as a value and filters by it', async () => {
+        const fetcher = vi.fn<Fetch>(async (_input, init) => {
+            const body = requestBody(init?.body)
+            expect(recordBody(body.variables).filter).toMatchObject({
+                AND: [expect.objectContaining({ siteTag: 'site' }), { refererHost: '' }],
+            })
+            return graphql({
+                aggregate: [{ avg: { sampleInterval: 1 }, count: 3, sum: { visits: 3 } }],
+                rows: [
+                    {
+                        avg: { sampleInterval: 1 },
+                        count: 3,
+                        dimensions: { referer: '' },
+                        sum: { visits: 3 },
+                    },
+                ],
+            })
+        })
+
+        const direct = await webAnalytics(fetcher).query({
+            groupBy: { referer: true },
+            select: { visits: true },
+            time: range,
+            where: { referer: '' },
+        })
+
+        expect(direct.rows).toEqual([{ dimensions: { referer: '' }, metrics: { visits: 3 } }])
+        expect(fetcher).toHaveBeenCalledOnce()
+    })
+
+    it('reports a Workers bucket one calculation lacks as null for that Metric', async () => {
+        const fetcher = vi.fn<Fetch>(async () =>
+            Response.json({
+                result: {
+                    calculations: [
+                        workersCalculation('workerInvocations', 50, [
+                            '2026-08-01T00:00:00Z',
+                            '2026-08-01T01:00:00Z',
+                        ]),
+                        workersCalculation('workerDurationP95', 120, ['2026-08-01T01:00:00Z']),
+                    ],
+                    run: { status: 'COMPLETED' },
+                },
+            }),
+        )
+        const insight = createInsight({
+            now,
+            providers: [
+                cloudflareWorkersObservability({
+                    accountId: 'account',
+                    apiToken: 'token',
+                    fetch: fetcher,
+                }),
+            ],
+        })
+
+        const result = await insight.query({
+            include: { rows: true },
+            select: { workerDurationP95: true, workerInvocations: true },
+            time: { from: range.from, grain: 'hour', to: '2026-08-01T02:00:00.000Z' },
+        })
+
+        expect(result.rows).toEqual([
+            {
+                metrics: { workerDurationP95: null, workerInvocations: 50 },
+                time: '2026-08-01T00:00:00.000Z',
+            },
+            {
+                metrics: { workerDurationP95: 120, workerInvocations: 50 },
+                time: '2026-08-01T01:00:00.000Z',
+            },
+        ])
+    })
+})

@@ -553,6 +553,86 @@ describe('Google Search Console adapter', () => {
             expect.objectContaining({ code: 'INSIGHT_W6002' }),
         )
     })
+
+    it('reads past a full page of hours outside the range until the requested rows arrive', async () => {
+        const fetcher = vi.fn<Fetch>(async (_input, init) => {
+            const { rowLimit, startRow } = requestBody(init?.body)
+            return Response.json({
+                rows:
+                    startRow === 0
+                        ? Array.from({ length: Number(rowLimit) }, () =>
+                              row(['2026-08-01T00:00:00-07:00'], 1),
+                          )
+                        : [
+                              row(['2026-08-01T03:00:00-07:00'], 2),
+                              row(['2026-08-01T04:00:00-07:00'], 3),
+                          ],
+            })
+        })
+        const source = googleSearchConsole({
+            advanced: { maxRows: 50_000 },
+            auth: { getAccessToken: () => 'token' },
+            dataState: 'hourly_all',
+            fetch: fetcher,
+            property: 'sc-domain:example.com',
+        }).adapters.searchAnalytics
+
+        const result = await source.execute(
+            normalized({
+                grain: 'hour',
+                include: { aggregate: false, rows: true },
+                limit: 2,
+                time: { from: '2026-08-01T10:00:00.000Z', to: '2026-08-01T12:00:00.000Z' },
+            }),
+            context,
+        )
+
+        expect(result.data.rows).toEqual([
+            { metrics: { clicks: 2 }, time: '2026-08-01T10:00:00.000Z' },
+            { metrics: { clicks: 3 }, time: '2026-08-01T11:00:00.000Z' },
+        ])
+        expect(fetcher.mock.calls.map(([, init]) => requestBody(init?.body).startRow)).toEqual([
+            0, 25_000,
+        ])
+        // Hour rows are cut to the hour-aligned range, so nothing was widened.
+        const codes = result.quality?.warnings?.map((warning) => warning.code)
+        expect(codes).toContain('INSIGHT_W6005')
+        expect(codes).not.toContain('INSIGHT_W6006')
+    })
+
+    it('reports Pacific days for a range in another time zone', async () => {
+        const bodies: Record<string, unknown>[] = []
+        const fetcher = vi.fn<Fetch>(async (_input, init) => {
+            bodies.push(requestBody(init?.body))
+            return Response.json({ rows: [row(['2026-07-31'], 1), row(['2026-08-01'], 2)] })
+        })
+        const source = googleSearchConsole({
+            auth: { getAccessToken: () => 'token' },
+            dataState: 'all',
+            fetch: fetcher,
+            property: 'sc-domain:example.com',
+        }).adapters.searchAnalytics
+
+        // Midnight to midnight in Tokyo overlaps two Pacific days.
+        const result = await source.execute(
+            normalized({
+                grain: 'day',
+                include: { aggregate: false, rows: true },
+                time: { from: '2026-07-31T15:00:00.000Z', to: '2026-08-01T15:00:00.000Z' },
+                timezone: 'Asia/Tokyo',
+            }),
+            context,
+        )
+
+        expect(bodies[0]).toMatchObject({ endDate: '2026-08-01', startDate: '2026-07-31' })
+        expect(result.data.rows?.map((entry) => entry.time)).toEqual([
+            '2026-07-31T07:00:00.000Z',
+            '2026-08-01T07:00:00.000Z',
+        ])
+        expect(result.quality?.warnings?.map((warning) => warning.code)).toEqual(
+            expect.arrayContaining(['INSIGHT_W6005', 'INSIGHT_W6006']),
+        )
+    })
 })
 
 const requestBody = (value: BodyInit | null | undefined): Record<string, unknown> => {
