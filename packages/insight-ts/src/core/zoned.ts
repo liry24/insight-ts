@@ -207,7 +207,9 @@ export const nextZoned = (start: number, unit: CalendarUnit, timeZone: string): 
         const next = start + hourMs
         const wall = wallTime(next, timeZone)
         if (wall.minute === 0 && wall.second === 0) return next
-        // A 30-minute transition: the next bucket starts at the next whole hour.
+        // A sub-hour forward shift may pass a whole hour inside `start + 1h`; land on it if so.
+        const floored = floorZoned(next, 'hour', timeZone)
+        if (floored > start) return floored
         return next + (60 - wall.minute) * minuteMs - wall.second * 1000
     }
     const wall = wallTime(start, timeZone)
