@@ -1,71 +1,168 @@
-/* oxlint-disable typescript/no-unsafe-type-assertion, typescript/unbound-method -- OTel interfaces are structurally mocked at the adapter boundary */
+/* oxlint-disable typescript/no-unsafe-type-assertion -- OTel interfaces are structurally mocked at the plugin boundary */
 
-import { context, trace, TraceFlags, type Span, type Tracer } from '@opentelemetry/api'
+import {
+    context,
+    trace,
+    TraceFlags,
+    type Context,
+    type Span,
+    type SpanOptions,
+    type Tracer,
+} from '@opentelemetry/api'
 import { describe, expect, it, vi } from 'vitest'
 
-import { createOpenTelemetryInstrumentation } from '../src/integrations/opentelemetry/index.ts'
+import { createInsight, defineProvider } from '../src/core/index.ts'
+import { activeTraceContext, otelPlugin } from '../src/integrations/opentelemetry/index.ts'
+import { defineMetricAdapter, type MetricAdapterOutput } from '../src/metrics/index.ts'
 
-describe('OpenTelemetry instrumentation adapter', () => {
-    it('uses a host-owned Tracer and closes spans on success', async () => {
-        const span = fakeSpan()
-        const startActiveSpan = vi.fn<
-            (name: string, options: unknown, operation: (span: Span) => unknown) => unknown
-        >((_name, _options, operation) => operation(span))
-        const instrumentation = createOpenTelemetryInstrumentation({
-            // oxlint-disable-next-line typescript/no-unnecessary-type-assertion
-            tracer: { startActiveSpan } as unknown as Tracer,
-        })
+interface RecordedSpan {
+    attributes: Record<string, unknown>
+    ended: number
+    exceptions: unknown[]
+    name: string
+    parent: RecordedSpan | undefined
+    status: unknown
+}
 
-        await expect(
-            instrumentation.run('insight.query', { 'insight.query.count': 2 }, (active) => {
-                active.setAttribute('insight.provider', 'demo')
-                return 42
+/** A tracer that records spans and the span each one is parented to. */
+const recordingTracer = () => {
+    const spans: RecordedSpan[] = []
+    const bySpan = new WeakMap<Span, RecordedSpan>()
+    const startSpan = (name: string, options: SpanOptions = {}, parentContext?: Context) => {
+        const parentSpan = parentContext ? trace.getSpan(parentContext) : undefined
+        const recorded: RecordedSpan = {
+            attributes: { ...options.attributes },
+            ended: 0,
+            exceptions: [],
+            name,
+            parent: parentSpan ? bySpan.get(parentSpan) : undefined,
+            status: undefined,
+        }
+        const span = {
+            end: () => {
+                recorded.ended += 1
+            },
+            isRecording: () => true,
+            recordException: (exception: unknown) => {
+                recorded.exceptions.push(exception)
+            },
+            setAttribute: (key: string, value: unknown) => {
+                recorded.attributes[key] = value
+                return span
+            },
+            setStatus: (status: unknown) => {
+                recorded.status = status
+                return span
+            },
+            spanContext: () => ({
+                spanId: '00f067aa0ba902b7',
+                traceFlags: TraceFlags.SAMPLED,
+                traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
             }),
-        ).resolves.toBe(42)
-        expect(startActiveSpan).toHaveBeenCalledWith(
-            'insight.query',
-            { attributes: { 'insight.query.count': 2 } },
-            expect.any(Function),
-        )
-        expect(span.setAttribute).toHaveBeenCalledWith('insight.provider', 'demo')
-        expect(span.end).toHaveBeenCalledOnce()
+        } as unknown as Span
+        bySpan.set(span, recorded)
+        spans.push(recorded)
+        return span
+    }
+    return { spans, tracer: { startSpan } as unknown as Tracer }
+}
+
+const client = (
+    tracer: Tracer,
+    execute: () => MetricAdapterOutput | Promise<MetricAdapterOutput>,
+) =>
+    createInsight({
+        plugins: [otelPlugin({ tracer })],
+        providers: [
+            defineProvider({
+                adapters: {
+                    usage: defineMetricAdapter({
+                        dimensions: { account: { operators: ['eq'], type: 'string' } },
+                        execute,
+                        metrics: { spent: {} },
+                    }),
+                },
+                id: 'app',
+            }),
+        ],
     })
 
-    it('records errors and wraps non-Error rejections while still closing the span', async () => {
-        const span = fakeSpan()
-        const tracer = {
-            startActiveSpan: vi.fn<
-                (name: string, options: unknown, operation: (span: Span) => unknown) => unknown
-            >((_name, _options, operation) => operation(span)),
-        } as unknown as Tracer
-        const instrumentation = createOpenTelemetryInstrumentation({ tracer })
-        const error = new Error('failed')
+const query = {
+    select: { spent: true },
+    time: { from: '2026-08-01T00:00:00Z', to: '2026-08-02T00:00:00Z' },
+    where: { account: 'secret-account' },
+} as const
 
-        await expect(
-            instrumentation.run('insight.provider.execute', {}, () => {
-                throw error
-            }),
-        ).rejects.toBe(error)
-        expect(span.recordException).toHaveBeenCalledWith(error)
-        expect(span.setStatus).toHaveBeenCalledWith(expect.objectContaining({ code: 2 }))
-        expect(span.end).toHaveBeenCalledOnce()
+describe('otelPlugin', () => {
+    it('traces a query and its Provider execution without exposing query values', async () => {
+        const { spans, tracer } = recordingTracer()
+        const insight = client(tracer, () => ({ aggregate: { spent: 1 } }))
 
-        await expect(
-            instrumentation.run('insight.provider.execute', {}, () => {
-                throw 'string-failure'
-            }),
-        ).rejects.toBe('string-failure')
-        expect(span.recordException).toHaveBeenLastCalledWith(
-            expect.objectContaining({ cause: 'string-failure', message: 'Non-Error exception' }),
+        await insight.query(query)
+
+        expect(spans.map(({ name }) => name)).toEqual(['insight.query', 'insight.provider.execute'])
+        expect(spans[0]).toMatchObject({
+            attributes: {
+                'insight.adapter': 'app.usage',
+                'insight.provider': 'app',
+                'insight.scope': 'default',
+                'insight.source': 'auto',
+            },
+            ended: 1,
+        })
+        expect(spans[1]).toMatchObject({
+            attributes: {
+                'insight.request.count': 1,
+                'insight.scheduler.deduplicated.count': 0,
+                'insight.scheduler.flush.size': 1,
+            },
+            ended: 1,
+            parent: spans[0],
+        })
+        expect(JSON.stringify(spans.map(({ attributes }) => attributes))).not.toMatch(
+            /secret-account|2026-08-0/,
         )
+        // The plugin has no controller.
+        // @ts-expect-error otelPlugin adds nothing to the client
+        expect(insight.opentelemetry).toBeUndefined()
     })
 
-    it('reads active trace context only when a valid span is active', () => {
-        const instrumentation = createOpenTelemetryInstrumentation({
-            name: 'test-service',
-            version: '1.0.0',
+    it('reports a shared execution once with its de-duplication count', async () => {
+        const { spans, tracer } = recordingTracer()
+        const insight = client(tracer, () => ({ aggregate: { spent: 1 } }))
+
+        await Promise.all([insight.query(query), insight.query(query)])
+
+        const executions = spans.filter(({ name }) => name === 'insight.provider.execute')
+        expect(spans.filter(({ name }) => name === 'insight.query')).toHaveLength(2)
+        expect(executions).toHaveLength(1)
+        expect(executions[0]?.attributes).toMatchObject({
+            'insight.request.count': 2,
+            'insight.scheduler.deduplicated.count': 1,
         })
-        expect(instrumentation.activeTraceContext?.()).toBeUndefined()
+    })
+
+    it('records failures on both spans and closes them', async () => {
+        const { spans, tracer } = recordingTracer()
+        const failure = new Error('down')
+        const insight = client(tracer, () => {
+            throw failure
+        })
+
+        await expect(insight.query(query)).rejects.toBe(failure)
+        // @ts-expect-error invalid queries fail validation before any span starts
+        await expect(insight.query({ ...query, select: { missing: true } })).rejects.toMatchObject({
+            code: 'INSIGHT_Q2002',
+        })
+
+        expect(spans).toHaveLength(2)
+        for (const span of spans) {
+            expect(span).toMatchObject({ ended: 1, exceptions: [failure], status: { code: 2 } })
+        }
+    })
+
+    it('reads the active trace context only when a valid span is active', () => {
+        expect(activeTraceContext()).toBeUndefined()
 
         const spanContext = {
             spanId: '00f067aa0ba902b7',
@@ -75,7 +172,7 @@ describe('OpenTelemetry instrumentation adapter', () => {
         const active = trace.setSpan(context.active(), trace.wrapSpanContext(spanContext))
         const activeSpy = vi.spyOn(context, 'active').mockReturnValue(active)
         try {
-            expect(instrumentation.activeTraceContext?.()).toEqual({
+            expect(activeTraceContext()).toEqual({
                 spanId: '00f067aa0ba902b7',
                 traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
             })
@@ -84,13 +181,3 @@ describe('OpenTelemetry instrumentation adapter', () => {
         }
     })
 })
-
-function fakeSpan(): Span {
-    // oxlint-disable-next-line typescript/no-unnecessary-type-assertion
-    return {
-        end: vi.fn<Span['end']>(),
-        recordException: vi.fn<Span['recordException']>(),
-        setAttribute: vi.fn<Span['setAttribute']>(),
-        setStatus: vi.fn<Span['setStatus']>(),
-    } as unknown as Span
-}

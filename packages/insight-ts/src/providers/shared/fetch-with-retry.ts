@@ -1,6 +1,6 @@
 /* eslint-disable no-await-in-loop -- retries must wait for each response and delay sequentially */
 
-import { retryableStatuses } from '../../core/errors.ts'
+import { networkError, retryableStatuses } from '../../core/errors.ts'
 
 const maxRetryDelay = 30_000
 
@@ -8,6 +8,8 @@ type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 
 interface FetchRetryOptions {
     now?: () => number
+    /** The Provider id a network failure's `ProviderError` names. */
+    provider?: string
     random?: () => number
     retries?: number
     sleep?: (milliseconds: number, signal?: AbortSignal) => Promise<void>
@@ -31,7 +33,8 @@ export const fetchWithRetry = async (
         } catch (error) {
             signal?.throwIfAborted()
             // Fetch uses TypeError for network failures. Application exceptions are not transient.
-            if (!(error instanceof TypeError) || attempt >= retries) throw error
+            if (!(error instanceof TypeError)) throw error
+            if (attempt >= retries) throw networkError(options.provider ?? 'provider', error)
             const delay = retryDelay(undefined, attempt, options)
             await (signal ? sleep(delay, signal) : sleep(delay))
             continue

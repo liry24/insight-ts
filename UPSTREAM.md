@@ -12,6 +12,16 @@ Code that exists solely for an upstream bug, gap, or transition; delete each ent
   also mounts storage under `nitro.storage` rather than `nitro.kv`.
 - **Remove when:** Nuxt builds with Nitro 3 by default and Insight.ts drops Nitro 2 support.
 
+## nostics registry tags on `ProviderError`
+
+- **Files:** `packages/insight-ts/src/core/errors.ts` (`ProviderError`, `registryTags`).
+- **Reason:** nostics 1.4 recognizes a diagnostic in a registry's `.is` checks only by a private
+  symbol tag that the registry's own code handles attach, and offers no way to register a
+  `Diagnostic` subclass. `ProviderError` copies the tags from a catalog-built `INSIGHT_P5001`
+  diagnostic so `insightDiagnostics.INSIGHT_P5001.is(error)` and `isInsightError` hold for it.
+- **Remove when:** nostics supports branding subclasses or constructing registry diagnostics with a
+  custom class.
+
 ## Nitro configuration typing in the module hook
 
 - **Files:** `packages/insight-ts/src/integrations/nuxt/module.ts` (`NitroConfig`).

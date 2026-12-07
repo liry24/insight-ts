@@ -1,27 +1,37 @@
-import { InsightError, invalidConfiguration } from './errors.ts'
-import { trackPipeline } from './insight.ts'
-import { isRecord, utf8Decoder } from './shared.ts'
+import { invalidConfiguration, invalidEvent, isInsightError } from '../core/errors.ts'
+import { isRecord, utf8Decoder } from '../core/shared.ts'
 import type { Event } from './types.ts'
 
 const bodyLimit = 64 * 1024
 const batchLimit = 100
 const bodyTooLarge = Symbol('bodyTooLarge')
 
-/** Any Scope client with `track()`, such as `insight` or `insight.scope('web')`. */
-export interface EventRelayClient {
-    readonly track: (...arguments_: never[]) => Promise<void>
+/** Validates and delivers events; the browser relay uses it in two phases. */
+export interface TrackPipeline {
+    deliver(event: Event): Promise<void>
+    prepare(name: string, properties: unknown, origin: Event['origin']): Promise<Event>
+}
+
+const pipelines = new WeakMap<object, TrackPipeline>()
+
+export const registerPipeline = (controller: object, pipeline: TrackPipeline): void => {
+    pipelines.set(controller, pipeline)
 }
 
 /**
- * Handle one browser event batch with Web `Request` and `Response` objects. Every event is
- * validated before any is delivered, so an invalid batch delivers nothing.
+ * Handle one browser event batch with Web `Request` and `Response` objects, as `insight-ts/browser`
+ * sends it. Every event is validated before any is delivered, so an invalid batch delivers nothing.
+ *
+ * @example
+ * ```ts
+ * export default defineHandler((event) => relayEvents(event.req, useInsight().events))
+ * ```
  */
-export const relayEvents = async (
-    request: Request,
-    client: EventRelayClient,
-): Promise<Response> => {
-    const pipeline = trackPipeline(client)
-    if (!pipeline) throw invalidConfiguration('relayEvents requires an Insight Scope client')
+export const relayEvents = async (request: Request, events: object): Promise<Response> => {
+    const pipeline = isRecord(events) ? pipelines.get(events) : undefined
+    if (!pipeline) {
+        throw invalidConfiguration('relayEvents requires insight.events from eventsPlugin')
+    }
     if (request.method !== 'POST') {
         return new Response('Method not allowed', { headers: { allow: 'POST' }, status: 405 })
     }
@@ -29,19 +39,19 @@ export const relayEvents = async (
     if (type !== 'application/json') {
         return new Response('Content-Type must be application/json', { status: 415 })
     }
-    let events: Event[]
+    let batch: Event[]
     try {
-        const batch = parseBatch(await readBody(request))
-        events = await Promise.all(
-            batch.map(({ name, properties }) => pipeline.prepare(name, properties, 'client')),
+        const parsed = parseBatch(await readBody(request))
+        batch = await Promise.all(
+            parsed.map(({ name, properties }) => pipeline.prepare(name, properties, 'client')),
         )
     } catch (error) {
         if (error === bodyTooLarge) return new Response('Event batch is too large', { status: 413 })
-        if (error instanceof InsightError && error.code !== 'INVALID_EVENT') throw error
+        if (isInsightError(error) && error.code !== 'INSIGHT_E3001') throw error
         return new Response('Invalid event batch', { status: 400 })
     }
     try {
-        await Promise.all(events.map((event) => pipeline.deliver(event)))
+        await Promise.all(batch.map((event) => pipeline.deliver(event)))
     } catch {
         return new Response('Event delivery failed', { status: 503 })
     }
@@ -81,7 +91,12 @@ const readBody = async (request: Request): Promise<string> => {
 }
 
 const parseBatch = (body: string): { name: string; properties: unknown }[] => {
-    const value: unknown = JSON.parse(body)
+    let value: unknown
+    try {
+        value = JSON.parse(body)
+    } catch {
+        throw invalidEvent('Event batch is not JSON')
+    }
     if (
         !isRecord(value) ||
         Object.keys(value).length !== 1 ||
@@ -89,7 +104,7 @@ const parseBatch = (body: string): { name: string; properties: unknown }[] => {
         value.events.length === 0 ||
         value.events.length > batchLimit
     ) {
-        throw new InsightError('INVALID_EVENT', 'Invalid event batch')
+        throw invalidEvent('Invalid event batch')
     }
     return value.events.map((event: unknown) => {
         if (
@@ -98,7 +113,7 @@ const parseBatch = (body: string): { name: string; properties: unknown }[] => {
             typeof event.name !== 'string' ||
             (event.properties !== undefined && !isRecord(event.properties))
         ) {
-            throw new InsightError('INVALID_EVENT', 'Invalid event')
+            throw invalidEvent('Invalid event')
         }
         return { name: event.name, properties: event.properties }
     })

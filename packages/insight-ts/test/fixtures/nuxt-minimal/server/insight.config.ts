@@ -1,4 +1,5 @@
-import { defineInsightConfig, defineProvider, type Event } from 'insight-ts'
+import { defineInsightConfig, defineProvider } from 'insight-ts'
+import { eventsPlugin, type Event } from 'insight-ts/events'
 import { defineMetricAdapter } from 'insight-ts/metrics'
 import { useRuntimeConfig } from 'nuxt/server'
 import * as v from 'valibot'
@@ -10,19 +11,25 @@ export const delivered: Event[] = []
 export default defineInsightConfig(() => {
     const requests = Number(useRuntimeConfig().fixtureRequests)
     return {
-        events: { signup: v.strictObject({ plan: v.picklist(['free', 'pro']) }) },
+        plugins: [
+            eventsPlugin({
+                destinations: [
+                    {
+                        track(event) {
+                            delivered.push(event)
+                        },
+                    },
+                ],
+                events: { signup: v.strictObject({ plan: v.picklist(['free', 'pro']) }) },
+            }),
+        ],
         providers: [
             defineProvider({
                 adapters: {
                     usage: defineMetricAdapter({
-                        execute: () => ({ values: { requests } }),
+                        execute: () => ({ aggregate: { requests } }),
                         metrics: { requests: {} },
                     }),
-                },
-                events: {
-                    track(event) {
-                        delivered.push(event)
-                    },
                 },
                 id: 'server-only-fixture',
             }),

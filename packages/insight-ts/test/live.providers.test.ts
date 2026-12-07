@@ -52,22 +52,17 @@ describe.skipIf(!live)('live Providers', () => {
             ],
         })
 
-        const result = await insight.metrics({
-            dimensions: ['country'],
+        const result = await insight.query({
+            groupBy: { country: true },
             limit: 5,
-            projection: 'both',
-            metrics: ['pageViews', 'visits'],
+            orderBy: { visits: 'desc' },
+            select: { pageViews: true, visits: true },
             time: { ...lastWeek, grain: 'day' },
         })
 
         expect(result.aggregate.pageViews).toBeTypeOf('number')
         expect(result.rows.length).toBeLessThanOrEqual(5)
-        for (const row of result.rows) {
-            expect(
-                row.dimensions?.country === null ||
-                    /^[A-Z]{2}$/.test(String(row.dimensions?.country)),
-            ).toBe(true)
-        }
+        for (const row of result.rows) expect(row.dimensions.country).toMatch(/^[A-Z]{2}$/)
     })
 
     it.skipIf(!credentials || !dataset)('queries Cloudflare Analytics Engine', async () => {
@@ -75,11 +70,10 @@ describe.skipIf(!live)('live Providers', () => {
             providers: [cloudflareAnalyticsEngine({ accountId, apiToken, dataset })],
         })
 
-        const result = await insight.metrics({
-            dimensions: ['name'],
+        const result = await insight.query({
+            groupBy: { name: true },
             limit: 5,
-            projection: 'both',
-            metrics: ['events'],
+            select: { events: true },
             time: lastWeek,
         })
 
@@ -92,20 +86,13 @@ describe.skipIf(!live)('live Providers', () => {
             providers: [cloudflareWorkersObservability({ accountId, apiToken })],
         })
 
-        const [logs, traces, metrics] = await Promise.all([
-            insight.logs({
-                limit: 5,
-                time: lastHour,
-                where: { severity: { in: ['warn', 'error'] } },
-            }),
-            insight.traces({ limit: 5, time: lastHour }),
-            insight.metrics({ metrics: ['workerInvocations'], time: lastHour }),
-        ])
+        const result = await insight.query({
+            select: { workerInvocations: true },
+            time: { ...lastHour, grain: 'minute' },
+        })
 
-        expect(logs.logs.length).toBeLessThanOrEqual(5)
-        for (const log of logs.logs) expect(['warn', 'error']).toContain(log.severity)
-        expect(traces.traces.length).toBeLessThanOrEqual(5)
-        expect(metrics.aggregate.workerInvocations).toBeTypeOf('number')
+        expect(result.aggregate.workerInvocations).toBeTypeOf('number')
+        expect(result.rows.length).toBeLessThanOrEqual(60)
     })
 
     it.skipIf(!searchToken || !searchProperty)('queries Google Search Console', async () => {
@@ -118,19 +105,18 @@ describe.skipIf(!live)('live Providers', () => {
             ],
         })
 
-        const result = await insight.metrics({
-            dimensions: ['country'],
+        const result = await insight.query({
+            groupBy: { country: true },
             limit: 5,
-            projection: 'both',
-            metrics: ['clicks', 'impressions'],
+            select: { clicks: true, impressions: true },
             time: lastWeek,
         })
 
         expect(result.aggregate.clicks).toBeTypeOf('number')
+        expect(result.rows.length).toBeLessThanOrEqual(5)
         for (const row of result.rows) {
             expect(
-                row.dimensions?.country === null ||
-                    /^[A-Z]{2}$/.test(String(row.dimensions?.country)),
+                row.dimensions.country === null || /^[A-Z]{2}$/.test(row.dimensions.country),
             ).toBe(true)
         }
     })

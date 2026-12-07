@@ -20,117 +20,106 @@ const packageRoot = join(import.meta.dir, '..')
 const cache = bunCache()
 const root = await mkdtemp(join(tmpdir(), 'insight-ts-consumers-'))
 
-const coreSource = `import { createInsight, defineInsightConfig, defineProvider, InsightError, relayEvents } from 'insight-ts'
+const coreSource = `import { createInsight, defineInsightConfig, defineProvider, isInsightError, isProviderError, ProviderError, validateConfig } from 'insight-ts'
 import { createBrowserInsight } from 'insight-ts/browser'
-import { cloudflareAnalyticsEngine, cloudflareWebAnalytics } from 'insight-ts/cloudflare'
+import { cloudflareAnalyticsEngine, cloudflareAnalyticsEngineEvents, cloudflareWebAnalytics } from 'insight-ts/cloudflare'
+import { formatDiagnostic, insightDiagnostics } from 'insight-ts/diagnostics'
+import { eventsPlugin, relayEvents } from 'insight-ts/events'
 import { googleSearchConsole } from 'insight-ts/google-search-console'
-import { createHistory } from 'insight-ts/history'
-import { defineLogAdapter } from 'insight-ts/logs'
-import { defineMetricAdapter, type MetricProjection } from 'insight-ts/metrics'
-import { createOpenTelemetryInstrumentation } from 'insight-ts/opentelemetry'
-import { defineTraceAdapter } from 'insight-ts/traces'
+import { historyPlugin } from 'insight-ts/history'
+import { defineMetricAdapter } from 'insight-ts/metrics'
+import { otelPlugin } from 'insight-ts/opentelemetry'
 
-const time = { from: '2026-08-01T00:00:00Z', to: '2026-08-02T00:00:00Z' }
+const time = { from: '2026-08-01T00:00:00Z', to: '2026-08-02T00:00:00Z' } as const
 const value = defineMetricAdapter({
-  execute: (query) => ({ points: [{ time: query.time.from, values: { value: 42 } }], values: { value: 42 } }),
+  execute: (query) => ({
+    aggregate: { value: 42 },
+    ...(query.grain ? { rows: [{ metrics: { value: 42 }, time: query.time.from }] } : {}),
+  }),
   metrics: { value: { aggregation: 'sum' } },
 })
-const logs = defineLogAdapter({
-  execute: ({ nativeCursor }) => nativeCursor
-    ? { logs: [{ id: 'log-0', timestamp: '2026-08-01T00:00:00Z' }] }
-    : { logs: [{ id: 'log-1', timestamp: '2026-08-01T00:01:00Z' }], nativeCursor: 'next' },
-})
-const traces = defineTraceAdapter({ execute: () => ({ traces: [{ startTime: '2026-08-01T00:00:00Z', traceId: 'trace-1' }] }) })
 const delivered: string[] = []
-const provider = defineProvider({
-  adapters: { logs, traces, value },
-  events: { track: (event) => void delivered.push(event.name) },
-  id: 'app',
-})
+const provider = defineProvider({ adapters: { value }, id: 'app' })
 const config = defineInsightConfig({
-  events: { ping: true },
-  instrumentation: createOpenTelemetryInstrumentation(),
+  plugins: [
+    eventsPlugin({ destinations: [{ track: (event) => void delivered.push(event.name) }], events: { ping: true } }),
+    otelPlugin(),
+  ],
   providers: [provider],
 })
 const insight = createInsight(config)
 
-const [first, traceResult, valueResult] = await Promise.all([
-  insight.logs({ limit: 1, time }),
-  insight.traces({ time }),
-  insight.metrics({ metrics: ['value'], time }),
-])
-if (!first.meta.pagination) throw new Error('Packed Log pagination failed')
-const second = await insight.logs({ cursor: first.meta.pagination.next, limit: 1, time })
-if (valueResult.aggregate.value !== 42 || second.logs[0]?.id !== 'log-0' || traceResult.traces[0]?.traceId !== 'trace-1') {
-  throw new Error('Packed Core runtime failed')
-}
-const rowsProjection: MetricProjection = 'rows'
-const rowResult = await insight.metrics({ metrics: ['value'], projection: rowsProjection, time: { ...time, grain: 'day' } })
-if (rowResult.rows[0]?.values.value !== 42 || 'aggregate' in rowResult) throw new Error('Packed Metric projection failed')
-// @ts-expect-error rows-only results do not expose aggregate
-void rowResult.aggregate
+const total = await insight.query({ select: { value: true }, time })
+const series = await insight.query({ fillMissing: 0, select: { value: true }, time: { ...time, grain: 'day' } })
+if (total.aggregate.value !== 42 || series.rows[0]?.metrics.value !== 42) throw new Error('Packed Core runtime failed')
+if (!insight.describe().scopes.default?.adapters['app.value']) throw new Error('Packed describe failed')
 
 const relayed = await relayEvents(new Request('https://app.example/api/_insight/events', {
   body: JSON.stringify({ events: [{ name: 'ping' }] }),
   headers: { 'content-type': 'application/json' },
   method: 'POST',
-}), insight)
+}), insight.events)
 if (relayed.status !== 204 || delivered.join() !== 'ping') throw new Error('Packed event relay failed')
 
-const rejected = await insight.metrics({ metrics: ['value'], time: { from: '2026-08-01', to: '2026-08-02' } }).catch((error: unknown) => error)
-if (!(rejected instanceof InsightError) || rejected.code !== 'INVALID_QUERY') throw new Error('Packed InsightError failed')
+const rejected = await insight.query({ select: { value: true }, time: { from: String('2026-08-01'), to: time.to } }).catch((error: unknown) => error)
+if (!isInsightError(rejected) || !insightDiagnostics.INSIGHT_Q2001.is(rejected)) throw new Error('Packed diagnostics failed')
+if (!formatDiagnostic(rejected).includes('https://insight.liria.me/errors#insight_q2001')) throw new Error('Packed docs links failed')
+const unavailable = new ProviderError('app', 'Unavailable', { status: 503 })
+if (!isProviderError(unavailable) || !insightDiagnostics.INSIGHT_P5002.is(unavailable)) throw new Error('Packed ProviderError failed')
+const validation = validateConfig({ providers: [cloudflareWebAnalytics({ siteTag: 'site' })] })
+if (validation.ok || validation.diagnostics[0]?.code !== 'INSIGHT_C1001') throw new Error('Packed validateConfig failed')
 
 const items = new Map<string, unknown>()
 const archived = createInsight({
-  history: createHistory({
+  plugins: [historyPlugin({
     storage: {
       getItem: (key) => items.get(key) ?? null,
       removeItem: (key) => void items.delete(key),
       setItem: (key, item) => void items.set(key, item),
     },
-  }),
+  })],
   providers: [provider],
 })
 await archived.history.sync({ range: time })
-const restored = await archived.metrics({ metrics: ['value'], time })
+const restored = await archived.query({ select: { value: true }, source: 'history', time })
 if (restored.aggregate.value !== 42 || restored.meta.quality?.source !== 'history') throw new Error('Packed History failed')
 
 const webOnly = cloudflareWebAnalytics({ accountId: 'account', apiToken: 'token', siteTag: 'site' })
 const cloudflareInsight = createInsight({ providers: [webOnly] })
 const fullCloudflare = createInsight({
-  providers: [
-    cloudflareWebAnalytics({ siteTag: 'site' }),
-    cloudflareAnalyticsEngine({ dataset: 'events' }),
-  ],
+  providers: [cloudflareWebAnalytics({ siteTag: 'site' }), cloudflareAnalyticsEngine({ dataset: 'events' })],
 })
 const searchInsight = createInsight({ providers: [googleSearchConsole({
   auth: { getAccessToken: async () => 'token' }, property: 'sc-domain:example.com',
 })] })
 
 async function verifyPublishedTypes() {
-  const traffic = await cloudflareInsight.metrics({
-    dimensions: ['path'], metrics: ['pageViews'], time,
+  const traffic = await cloudflareInsight.query({
+    groupBy: { path: true }, select: { pageViews: true }, time,
     where: { country: { in: ['JP'] } },
   })
   const pageViews: number | null = traffic.aggregate.pageViews
   void pageViews
-  // @ts-expect-error an unconfigured canonical Metric is absent
-  cloudflareInsight.metrics({ metrics: ['events'], time })
-  // @ts-expect-error unsupported metric
-  cloudflareInsight.metrics({ metrics: ['clicks'], time })
+  // @ts-expect-error an unconfigured Metric is absent
+  cloudflareInsight.query({ select: { events: true }, time })
   // @ts-expect-error unsupported dimension
-  cloudflareInsight.metrics({ dimensions: ['query'], metrics: ['visits'], time })
+  cloudflareInsight.query({ groupBy: { query: true }, select: { visits: true }, time })
   // @ts-expect-error unsupported filter operator on country
-  cloudflareInsight.metrics({ metrics: ['visits'], time, where: { country: { contains: 'JP' } } })
-  // @ts-expect-error results continue by sending the query with its cursor
-  void insight.next
-  fullCloudflare.metrics({ metrics: ['events', 'visits'], time })
-  await searchInsight.metrics({ metrics: ['clicks'], time, where: { country: 'JP' } })
+  cloudflareInsight.query({ select: { visits: true }, time, where: { country: { contains: 'JP' } } })
+  // @ts-expect-error timestamps need a time and an offset
+  cloudflareInsight.query({ select: { visits: true }, time: { from: '2026-08-01', to: time.to } })
+  // @ts-expect-error otelPlugin adds no controller
+  void insight.opentelemetry
+  await insight.events.track('ping')
+  // @ts-expect-error the events plugin declares the event names
+  await insight.events.track('pong')
+  fullCloudflare.query({ select: { events: true }, time })
+  await searchInsight.query({ select: { clicks: true }, time, where: { country: 'JP' } })
   createBrowserInsight<{ ping: Record<never, never> }>({ endpoint: '/api/_insight/events' }).track('ping')
+  void cloudflareAnalyticsEngineEvents({ binding: { writeDataPoint() {} } })
 }
 void verifyPublishedTypes
 `
-
 const consumers: readonly Consumer[] = [
     {
         dependencies: ['typescript@6.0.3', '@opentelemetry/api@1.9.1'],
@@ -166,7 +155,7 @@ try {
     await rm(root, { force: true, recursive: true })
 }
 
-/** A Nuxt app with a browser relay Scope, History on Nitro storage, and the sync Task. */
+/** A Nuxt app with the browser relay, History on Nitro storage, and the sync Task. */
 function nuxtConsumer(name: string, nitro: 2 | 3, dependencies: readonly string[]): Consumer {
     const storage = nitro === 3 ? 'kv' : 'storage'
     return {
@@ -180,7 +169,7 @@ onMounted(() => insight.track('deploy'))
 <template><main>Packed Nuxt</main></template>
 `,
             'nuxt.config.ts': `export default defineNuxtConfig({
-  insight: { browser: { scope: 'web' }, history: { scopes: ['analytics'], sync: { days: 3 } } },
+  insight: { history: { scopes: ['analytics'], sync: { days: 3 } } },
   modules: ['insight-ts/nuxt'],
   nitro: { ${storage}: { insight: { driver: 'memory' } } },
 ${nitro === 3 ? "  server: { builder: '@nuxt/nitro-v3-server' },\n" : ''}})
@@ -204,19 +193,22 @@ const time = { from: '2026-08-01T00:00:00Z', to: '2026-08-04T00:00:00Z' }
 
 export default defineHandler(async () => {
   const insight = useInsight()
-  const result = await insight.scope('analytics').metrics({ metrics: ['requests'], time })
-  const requests: number | null | undefined = result.aggregate.requests
+  const result = await insight.scopes.analytics.query({ select: { requests: true }, time })
+  const requests: number | null = result.aggregate.requests
   // @ts-expect-error the generated client knows the configured Metrics
-  void (() => insight.scope('analytics').metrics({ metrics: ['missing'], time }))
+  void (() => insight.scopes.analytics.query({ select: { missing: true }, time }))
   // @ts-expect-error the generated client knows the configured Scopes
-  void (() => insight.scope('missing'))
+  void (() => insight.scopes.missing)
   const sync: (range: typeof time) => Promise<{ fetched: number; skipped: number }> = (range) =>
     insight.history.sync({ range })
+  const track: () => Promise<void> = () => insight.events.track('deploy')
   void sync
+  void track
   return { quality: result.meta.quality, requests }
 })
 `,
-            'server/insight.config.ts': `import { defineInsightConfig, defineProvider, type Event } from 'insight-ts'
+            'server/insight.config.ts': `import { defineInsightConfig, defineProvider } from 'insight-ts'
+import { eventsPlugin, type Event } from 'insight-ts/events'
 import { defineMetricAdapter } from 'insight-ts/metrics'
 
 const day = 86_400_000
@@ -224,26 +216,25 @@ export const delivered: Event[] = []
 export const executions: string[] = []
 
 export default defineInsightConfig({
-  events: { deploy: true },
+  plugins: [eventsPlugin({ destinations: [{ track: (event) => void delivered.push(event) }], events: { deploy: true } })],
   scopes: {
     analytics: [defineProvider({
       adapters: {
         traffic: defineMetricAdapter({
           execute(query) {
             executions.push(query.time.from)
-            const points: { time: string; values: { requests: number } }[] = []
+            const rows: { metrics: { requests: number }; time: string }[] = []
             for (let time = Date.parse(query.time.from); time < Date.parse(query.time.to); time += day) {
-              points.push({ time: new Date(time).toISOString(), values: { requests: new Date(time).getUTCDate() } })
+              rows.push({ metrics: { requests: new Date(time).getUTCDate() }, time: new Date(time).toISOString() })
             }
-            return { points, values: { requests: points.reduce((sum, point) => sum + point.values.requests, 0) } }
+            const requests = rows.reduce((sum, row) => sum + row.metrics.requests, 0)
+            return { aggregate: { requests }, ...(query.grain ? { rows } : {}) }
           },
-          history: {},
           metrics: { requests: { aggregation: 'sum' } },
         }),
       },
       id: 'analytics',
     })],
-    web: [defineProvider({ events: { track: (event) => void delivered.push(event) }, id: 'web' })],
   },
 })
 `,

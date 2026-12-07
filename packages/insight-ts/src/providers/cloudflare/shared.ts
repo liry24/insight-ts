@@ -1,18 +1,26 @@
-import { InsightError, ProviderError } from '../../core/errors.ts'
-import { isRecord } from '../../core/shared.ts'
-import { parseTimestamp } from '../../core/time.ts'
-import type { QueryQuality } from '../../core/types.ts'
+import {
+    missingConfiguration,
+    ProviderError,
+    unsupported,
+    type InsightError,
+} from '../../core/errors.ts'
 import type {
     DimensionValue,
     MetricAdapterOutput,
     NormalizedMetricQuery,
-} from '../../metrics/index.ts'
+    QueryQuality,
+} from '../../core/schema.ts'
+import { isRecord } from '../../core/shared.ts'
+import { parseTimestamp } from '../../core/time.ts'
 
 export type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 
 export interface CloudflareCredentials {
+    /** The Cloudflare account id. It may be set later, such as from runtime config. */
     accountId?: string
+    /** An API token with Analytics Read access. It is read on each request. */
     apiToken?: string
+    /** A custom `fetch`, such as for tests or proxies. */
     fetch?: Fetch
 }
 
@@ -27,13 +35,28 @@ export const requireCredentials = (
     product: string,
 ): { accountId: string; apiToken: string } => {
     if (!options.accountId || !options.apiToken) {
-        throw new InsightError(
-            'CONFIGURATION_MISSING',
-            `Cloudflare ${product} credentials are missing`,
-        )
+        throw missingConfiguration(`Cloudflare ${product} credentials are missing`)
     }
     return { accountId: options.accountId, apiToken: options.apiToken }
 }
+
+/** `validate()` diagnostics: missing credentials are reported without I/O. */
+export const credentialDiagnostics = (
+    options: CloudflareCredentials,
+    product: string,
+): InsightError[] =>
+    options.accountId && options.apiToken
+        ? []
+        : [
+              missingConfiguration(
+                  `Cloudflare ${product} needs ${[
+                      options.accountId ? '' : 'accountId',
+                      options.apiToken ? '' : 'apiToken',
+                  ]
+                      .filter(Boolean)
+                      .join(' and ')}`,
+              ),
+          ]
 
 export const malformed = (message: string): ProviderError =>
     new ProviderError('cloudflare', message, { status: 502 })
@@ -96,6 +119,18 @@ export const graphqlErrors = (payload: unknown): GraphQLErrorShape[] => {
     })
 }
 
+/** An `INSIGHT_W6007` warning for an error the Provider returned beside partial data. */
+export const partialError = (
+    product: string,
+    error: GraphQLErrorShape,
+): { code: 'INSIGHT_W6007'; message: string } => {
+    const code = error.extensions?.code ?? error.code
+    return {
+        code: 'INSIGHT_W6007',
+        message: `Cloudflare ${product} error${code === undefined ? '' : ` (${code})`}: ${error.message ?? 'no message'}`,
+    }
+}
+
 export const number = (value: unknown): number | null => {
     if (typeof value === 'number' && Number.isFinite(value)) return value
     if (typeof value === 'string' && value.trim() !== '') {
@@ -129,16 +164,33 @@ export const utcTimestamp = (value: unknown): string => {
     return new Date(time).toISOString()
 }
 
+/** Sampled results are estimates and carry an `INSIGHT_W6001` warning. */
 export const sampledQuality = (interval: number): QueryQuality =>
-    interval > 1 ? { approximate: true, sampled: true, sampleRate: 1 / interval } : {}
+    interval > 1
+        ? {
+              approximate: true,
+              sampled: true,
+              sampleRate: 1 / interval,
+              warnings: [
+                  {
+                      code: 'INSIGHT_W6001',
+                      message: `Cloudflare sampled one in ${Math.round(interval)} events; values are estimates`,
+                  },
+              ],
+          }
+        : {}
 
+/** Merge `sampledQuality` with other quality flags, keeping every warning. */
+export const withSampling = (interval: number, quality: QueryQuality): QueryQuality => {
+    const sampled = sampledQuality(interval)
+    const warnings = [...(sampled.warnings ?? []), ...(quality.warnings ?? [])]
+    return { ...sampled, ...quality, ...(warnings.length > 0 ? { warnings } : {}) }
+}
+
+/** The native grouping of a rows request: `time` first when the query has a grain. */
 export const rowDimensions = (query: NormalizedMetricQuery): readonly string[] => {
-    if (query.projection === 'aggregate') return []
-    const hasTime = query.dimensions.includes('time')
-    if (query.grain === 'auto' && !hasTime) return query.dimensions
-    return hasTime
-        ? ['time', ...query.dimensions.filter((dimension) => dimension !== 'time')]
-        : ['time', ...query.dimensions]
+    if (!query.include.rows) return []
+    return query.grain === undefined ? query.dimensions : ['time', ...query.dimensions]
 }
 
 export const reportMeta = (
@@ -148,9 +200,7 @@ export const reportMeta = (
     meta: {
         temporal: {
             bucketTimezone: query.timezone,
-            ...(query.projection !== 'aggregate' && query.grain !== 'auto'
-                ? { grain: query.grain }
-                : {}),
+            ...(query.include.rows && query.grain !== undefined ? { grain: query.grain } : {}),
             sourceTimezone: 'UTC',
         },
     },
@@ -158,12 +208,8 @@ export const reportMeta = (
 })
 
 export const requireUtc = (query: NormalizedMetricQuery, product: string): void => {
-    if (query.timezone !== 'UTC') {
-        throw new InsightError(
-            'UNSUPPORTED_OPERATION',
-            `Cloudflare ${product} supports UTC buckets only`,
-        )
-    }
+    if (query.timezone !== 'UTC')
+        throw unsupported(`Cloudflare ${product} supports UTC buckets only`)
 }
 
 export const captureResult = <T>(operation: () => T): PromiseSettledResult<T> => {

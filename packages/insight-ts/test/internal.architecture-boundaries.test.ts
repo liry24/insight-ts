@@ -7,7 +7,7 @@ const sourceRoot = resolve(import.meta.dirname, '..', 'src')
 const frameworks = /^(?:@opentelemetry|h3|nitro|nitropack|nuxt|vue)(?:\/|$)/
 const nonOtelFrameworks = /^(?:h3|nitro|nitropack|nuxt|vue)(?:\/|$)/
 const otelFrameworks = /^@opentelemetry(?:\/|$)/
-const capabilities = ['logs', 'metrics', 'traces']
+const capabilities = ['metrics']
 
 /**
  * Each layer lists the source directories and external frameworks it must not import.
@@ -17,26 +17,21 @@ const layers: readonly (readonly [
     blocked: readonly string[],
     blockedExternal: RegExp,
 ])[] = [
-    ['core', [...capabilities, 'history', 'integrations', 'providers'], frameworks],
-    ...capabilities.map(
-        (name) =>
-            [
-                name,
-                [
-                    ...capabilities.filter((other) => other !== name),
-                    'history',
-                    'integrations',
-                    'providers',
-                ],
-                frameworks,
-            ] as const,
-    ),
-    ['history', [...capabilities, 'integrations', 'providers'], frameworks],
+    [
+        'diagnostics',
+        ['core', 'events', 'history', 'integrations', ...capabilities, 'providers'],
+        frameworks,
+    ],
+    ['core', [...capabilities, 'events', 'history', 'integrations', 'providers'], frameworks],
+    ['metrics', ['events', 'history', 'integrations', 'providers'], frameworks],
+    ['events', [...capabilities, 'history', 'integrations', 'providers'], frameworks],
+    ['history', [...capabilities, 'events', 'integrations', 'providers'], frameworks],
     ['providers', ['history', 'integrations'], frameworks],
     [
         join('integrations', 'opentelemetry'),
         [
             ...capabilities,
+            'events',
             'history',
             'providers',
             join('integrations', 'browser'),
@@ -48,6 +43,7 @@ const layers: readonly (readonly [
         join('integrations', 'nuxt'),
         [
             ...capabilities,
+            'events',
             'history',
             'providers',
             join('integrations', 'browser'),
@@ -56,7 +52,6 @@ const layers: readonly (readonly [
         otelFrameworks,
     ],
 ]
-
 describe('architecture import boundaries', () => {
     it.each(layers)(
         'keeps %s free of %j and blocked frameworks',
@@ -73,13 +68,9 @@ describe('architecture import boundaries', () => {
         },
     )
 
-    it('keeps the browser client to Core errors so it never bundles server Core', async () => {
-        const errors = `${sourceRoot}/core/errors.ts`.replaceAll('\\', '/')
-        const violations = await importViolations(
-            join('integrations', 'browser'),
-            (specifier, target) =>
-                target === undefined ? frameworks.test(specifier) : target !== errors,
-        )
+    it('keeps the browser client self-contained so it bundles no server code or dependency', async () => {
+        // Every import is a violation: the browser entry must stand alone.
+        const violations = await importViolations(join('integrations', 'browser'), () => true)
 
         expect(violations).toEqual([])
     })

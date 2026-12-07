@@ -18,7 +18,7 @@ const features = [
     {
         title: 'OpenTelemetry',
         description:
-            'Emit insight.* spans and attach active trace context to tracked events automatically.',
+            'Trace queries and Provider executions as insight.* spans, and link server events to the active trace.',
     },
 ]
 </script>
@@ -37,9 +37,9 @@ const features = [
                         Add History, events, Nuxt, or OpenTelemetry when needed.
                     </h2>
                     <p class="text-muted mt-6 text-lg leading-8">
-                        History answers matching metric queries from storage and fetches only
-                        missing gaps live. Events and framework integrations stay separate so core
-                        queries remain lean.
+                        History answers matching Metric queries from storage and fetches only the
+                        unsynced end of the range live. Events, History, and OpenTelemetry are
+                        plugins, so core queries stay lean.
                     </p>
 
                     <pre

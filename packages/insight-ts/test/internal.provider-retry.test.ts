@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 
+import { isProviderError } from '../src/core/index.ts'
 import { fetchWithRetry } from '../src/providers/shared/fetch-with-retry.ts'
 
 type TestFetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
@@ -92,6 +93,28 @@ describe('provider read retries', () => {
             fetchWithRetry(applicationFetcher, 'https://provider.test/read', undefined, { sleep }),
         ).rejects.toBe(applicationError)
         expect(applicationFetcher).toHaveBeenCalledOnce()
+    })
+
+    it('reports a network failure that outlasts the retries as a retryable ProviderError', async () => {
+        const cause = new TypeError('network unavailable')
+        const fetcher = vi.fn<TestFetch>(async () => Promise.reject(cause))
+        const sleep = vi.fn<(milliseconds: number) => Promise<void>>(async () => {})
+
+        const failure: unknown = await fetchWithRetry(
+            fetcher,
+            'https://provider.test/read',
+            undefined,
+            { provider: 'cloudflare', sleep },
+        ).catch((error: unknown) => error)
+
+        expect(isProviderError(failure)).toBe(true)
+        expect(failure).toMatchObject({
+            cause,
+            code: 'INSIGHT_P5002',
+            provider: 'cloudflare',
+            retryable: true,
+        })
+        expect(fetcher).toHaveBeenCalledTimes(3)
     })
 
     it('stops after two retries for continuous 503 responses', async () => {

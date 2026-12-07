@@ -13,21 +13,23 @@ import {
 } from 'nuxt/kit'
 import type { Nuxt, NuxtModule } from 'nuxt/schema'
 
-import { InsightError } from '../../core/errors.ts'
+import { invalidConfiguration, missingConfiguration } from '../../core/errors.ts'
 import type { NuxtInsightHistoryOptions, NuxtInsightModuleOptions } from './types.ts'
 
 const relayRoute = '/api/_insight/events'
+const describeRoute = '/api/_insight/describe'
 const syncTask = 'insight:history:sync'
 
 interface History {
-    capabilities?: readonly string[]
+    adapters?: readonly string[]
     days: number
+    grains?: readonly string[]
     scopes?: readonly string[]
     sync: false | { cron?: string }
 }
 
 const module: NuxtModule<NuxtInsightModuleOptions> = defineNuxtModule<NuxtInsightModuleOptions>({
-    defaults: { browser: {}, history: false },
+    defaults: { browser: true, history: false },
     meta: {
         compatibility: { nuxt: '>=4.7.0' },
         configKey: 'insight',
@@ -35,18 +37,15 @@ const module: NuxtModule<NuxtInsightModuleOptions> = defineNuxtModule<NuxtInsigh
     },
     async setup(options, nuxt) {
         const configPath = await findPath(join(nuxt.options.serverDir, 'insight.config'))
-        if (!configPath) {
-            throw new InsightError(
-                'CONFIGURATION_MISSING',
-                'insight-ts/nuxt requires server/insight.config.ts',
-            )
-        }
+        if (!configPath)
+            throw missingConfiguration('insight-ts/nuxt requires server/insight.config.ts')
         const history = options.history ? historyOptions(options.history) : undefined
+        const dev = nuxt.options.dev
         const nitro3 = () => getNitroVersion(nuxt) === 3
 
         addServerTemplate({
             filename: '#insight/server',
-            getContents: () => serverTemplate(configPath, history, nitro3()),
+            getContents: () => serverTemplate(configPath, history, dev, nitro3()),
         })
         addServerImports([{ from: '#insight/server', name: 'useInsight' }])
         addTypeTemplate(
@@ -58,11 +57,19 @@ const module: NuxtModule<NuxtInsightModuleOptions> = defineNuxtModule<NuxtInsigh
             { nitro: true, nuxt: true },
         )
 
+        if (dev) {
+            const describe = addTemplate({
+                filename: 'insight/describe.mjs',
+                getContents: () => describeTemplate,
+                write: true,
+            })
+            addServerHandler({ handler: describe.dst, method: 'get', route: describeRoute })
+        }
+
         if (options.browser !== false) {
-            const scope = options.browser?.scope
             const relay = addTemplate({
                 filename: 'insight/relay.mjs',
-                getContents: () => relayTemplate(scope),
+                getContents: () => relayTemplate,
                 write: true,
             })
             addServerHandler({ handler: relay.dst, route: relayRoute })
@@ -90,7 +97,7 @@ const module: NuxtModule<NuxtInsightModuleOptions> = defineNuxtModule<NuxtInsigh
             : undefined
         nuxt.hook('nitro:config', (config) => {
             // The hook receives the Nitro 2 or Nitro 3 config; only shared fields are used.
-            configureNitro(config, nuxt.options.dev, history, task)
+            configureNitro(config, dev, history, task)
         })
     },
 })
@@ -109,14 +116,12 @@ interface NitroConfig {
 const historyOptions = (options: NuxtInsightHistoryOptions): History => {
     const days = (options.sync === false ? undefined : options.sync?.days) ?? 7
     if (!Number.isSafeInteger(days) || days <= 0) {
-        throw new InsightError(
-            'CONFIGURATION_INVALID',
-            'insight.history.sync.days must be a positive integer',
-        )
+        throw invalidConfiguration('insight.history.sync.days must be a positive integer')
     }
     return {
-        ...(options.capabilities ? { capabilities: options.capabilities } : {}),
+        ...(options.adapters ? { adapters: options.adapters } : {}),
         days,
+        ...(options.grains ? { grains: options.grains } : {}),
         ...(options.scopes ? { scopes: options.scopes } : {}),
         sync:
             options.sync === false ? false : options.sync?.cron ? { cron: options.sync.cron } : {},
@@ -133,8 +138,7 @@ const configureNitro = (
         ? [config.kv, config.storage, config.devStorage]
         : [config.kv, config.storage]
     if (!mounts.some((mount) => mount?.insight !== undefined)) {
-        throw new InsightError(
-            'CONFIGURATION_MISSING',
+        throw missingConfiguration(
             'Insight History requires an "insight" storage mount: nitro.storage.insight, or nitro.kv.insight with Nitro 3',
         )
     }
@@ -162,27 +166,68 @@ const typePath = (nuxt: Nuxt, filename: string, configPath: string): string => {
     return path.startsWith('.') ? path : `./${path}`
 }
 
-const selection = (history: History): string =>
+const historyPluginOptions = (history: History): string =>
     [
+        "storage: useKV('insight')",
+        history.grains ? `grains: ${JSON.stringify(history.grains)}` : '',
+        history.adapters ? `adapters: ${JSON.stringify(history.adapters)}` : '',
         history.scopes ? `scopes: ${JSON.stringify(history.scopes)}` : '',
-        history.capabilities ? `capabilities: ${JSON.stringify(history.capabilities)}` : '',
     ]
         .filter(Boolean)
-        .map((entry) => `, ${entry}`)
-        .join('')
+        .join(', ')
 
-const serverTemplate = (configPath: string, history: History | undefined, nitro3: boolean) => {
-    const storage = nitro3
-        ? "import { useKV } from 'nitro/kv'"
-        : "import { useStorage as useKV } from 'nitropack/runtime'"
-    return `import { createInsight } from 'insight-ts'
-${history ? `import { createHistory } from 'insight-ts/history'\n${storage}\n` : ''}import config from ${JSON.stringify(configPath)}
+/**
+ * The dev server prints each distinct quality warning once, with its fix and documentation link.
+ */
+const devWarningsPlugin = `const reported = new Set()
+const devWarnings = {
+  name: 'nuxtDevWarnings',
+  setup: () => ({
+    hooks: {
+      onWarning({ adapter, warning }) {
+        const key = adapter + '\\n' + warning.code + '\\n' + warning.message
+        if (reported.has(key)) return
+        reported.add(key)
+        console.warn(formatDiagnostic(warningDiagnostic(warning)))
+      },
+    },
+  }),
+}
+`
 
-let client
+const serverTemplate = (
+    configPath: string,
+    history: History | undefined,
+    dev: boolean,
+    nitro3: boolean,
+): string => {
+    const imports = [
+        "import { createInsight } from 'insight-ts'",
+        ...(history
+            ? [
+                  "import { historyPlugin } from 'insight-ts/history'",
+                  nitro3
+                      ? "import { useKV } from 'nitro/kv'"
+                      : "import { useStorage as useKV } from 'nitropack/runtime'",
+              ]
+            : []),
+        ...(dev
+            ? ["import { formatDiagnostic, warningDiagnostic } from 'insight-ts/diagnostics'"]
+            : []),
+        `import config from ${JSON.stringify(configPath)}`,
+    ]
+    const plugins = [
+        '...(options.plugins ?? [])',
+        ...(history ? [`historyPlugin({ ${historyPluginOptions(history)} })`] : []),
+        ...(dev ? ['devWarnings'] : []),
+    ]
+    return `${imports.join('\n')}
+
+${dev ? devWarningsPlugin : ''}let client
 export function useInsight() {
   if (client) return client
   const options = typeof config === 'function' ? config() : config
-  client = createInsight(${history ? `{ ...options, history: createHistory({ storage: useKV('insight')${selection(history)} }) }` : 'options'})
+  client = createInsight(${plugins.length === 1 ? 'options' : `{ ...options, plugins: [${plugins.join(', ')}] }`})
   return client
 }
 `
@@ -192,18 +237,31 @@ const serverTypes = (
     configModule: string,
     history: History | undefined,
 ): string => `declare module '#insight/server' {
-  type InsightOptions = import('insight-ts').InsightConfigOptions<typeof import(${JSON.stringify(configModule)}).default>${history ? `\n    & { history: import('insight-ts').HistoryExtension<import('insight-ts/history').HistoryController> }` : ''}
-  export function useInsight(): import('insight-ts').InsightClient<InsightOptions>
+  type InsightOptions = import('insight-ts').InsightConfigOptions<typeof import(${JSON.stringify(configModule)}).default>
+  export function useInsight(): import('insight-ts').InsightClient<InsightOptions>${history ? `\n    & { readonly history: import('insight-ts/history').HistoryController }` : ''}
 }
 `
 
-const relayTemplate = (
-    scope: string | undefined,
-): string => `import { defineHandler } from 'nuxt/server'
-import { relayEvents } from 'insight-ts'
+const describeTemplate = `import { defineHandler } from 'nuxt/server'
 import { useInsight } from '#insight/server'
 
-export default defineHandler((event) => relayEvents(event.req, useInsight()${scope ? `.scope(${JSON.stringify(scope)})` : ''}))
+export default defineHandler(() => useInsight().describe())
+`
+
+const relayTemplate = `import { defineHandler } from 'nuxt/server'
+import { insightDiagnostics } from 'insight-ts/diagnostics'
+import { relayEvents } from 'insight-ts/events'
+import { useInsight } from '#insight/server'
+
+export default defineHandler((event) => {
+  const events = useInsight().events
+  if (!events) {
+    throw insightDiagnostics.INSIGHT_C1001({
+      message: 'The browser event relay requires eventsPlugin in server/insight.config.ts; set insight.browser: false to remove the relay',
+    })
+  }
+  return relayEvents(event.req, events)
+})
 `
 
 const browserTemplate = `import { createBrowserInsight } from 'insight-ts/browser'
@@ -223,13 +281,20 @@ export function useInsightBrowser() {
 
 const browserTypes = (
     configModule: string,
-): string => `import type { EventDefinitions, EventInputs, InsightConfigOptions } from 'insight-ts'
+): string => `import type { InsightConfigOptions, InsightPlugin } from 'insight-ts'
 import type { BrowserInsight } from 'insight-ts/browser'
+import type { EventDefinitions, EventInputs, EventsController } from 'insight-ts/events'
 import type config from ${JSON.stringify(configModule)}
 
-type Events = InsightConfigOptions<typeof config> extends { events: infer TEvents extends EventDefinitions }
-  ? TEvents
-  : Record<never, never>
+type Plugin = InsightConfigOptions<typeof config> extends { readonly plugins: readonly (infer TPlugin)[] }
+  ? TPlugin
+  : never
+type EventsPlugin = Extract<Plugin, { readonly name: 'events' }>
+type Events = [EventsPlugin] extends [never]
+  ? Record<never, never>
+  : EventsPlugin extends InsightPlugin<'events', EventsController<infer TEvents extends EventDefinitions>>
+    ? TEvents
+    : Record<never, never>
 
 /** Track browser events through the relay. Calls on the server do nothing. */
 export declare function useInsightBrowser(): BrowserInsight<EventInputs<Events>>
@@ -249,7 +314,7 @@ export default defineTask({
     const result = await useInsight().history.sync({
       range,
       ...(payload?.scopes ? { scopes: payload.scopes } : {}),
-      ...(payload?.capabilities ? { capabilities: payload.capabilities } : {}),
+      ...(payload?.adapters ? { adapters: payload.adapters } : {}),
     })
     return { result }
   },

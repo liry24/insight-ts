@@ -31,6 +31,14 @@
             "types": "./dist/cloudflare.d.ts",
             "import": "./dist/cloudflare.js"
         },
+        "./diagnostics": {
+            "types": "./dist/diagnostics.d.ts",
+            "import": "./dist/diagnostics.js"
+        },
+        "./events": {
+            "types": "./dist/events.d.ts",
+            "import": "./dist/events.js"
+        },
         "./google-search-console": {
             "types": "./dist/google-search-console.d.ts",
             "import": "./dist/google-search-console.js"
@@ -38,10 +46,6 @@
         "./history": {
             "types": "./dist/history.d.ts",
             "import": "./dist/history.js"
-        },
-        "./logs": {
-            "types": "./dist/logs.d.ts",
-            "import": "./dist/logs.js"
         },
         "./metrics": {
             "types": "./dist/metrics.d.ts",
@@ -54,10 +58,6 @@
         "./opentelemetry": {
             "types": "./dist/opentelemetry.d.ts",
             "import": "./dist/opentelemetry.js"
-        },
-        "./traces": {
-            "types": "./dist/traces.d.ts",
-            "import": "./dist/traces.js"
         },
         "./package.json": "./package.json"
     },
@@ -73,6 +73,9 @@
         "test": "vitest run",
         "test:live": "INSIGHT_LIVE=1 vitest run live",
         "typecheck": "tsc --noEmit"
+    },
+    "dependencies": {
+        "nostics": "1.4.0"
     },
     "devDependencies": {
         "@arethetypeswrong/cli": "^0.18.5",

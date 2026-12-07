@@ -1,23 +1,23 @@
+import { defineMetricAdapter, type MetricHistoryOptions } from '../../core/adapter.ts'
 import {
-    InsightError,
     ProviderError,
     invalidConfiguration,
     invalidQuery,
+    missingConfiguration,
     unsupported,
 } from '../../core/errors.ts'
+import { sortRows } from '../../core/rows.ts'
+import type {
+    CanonicalWhere,
+    DimensionValue,
+    MetricAdapterOutput,
+    MetricRow,
+    MetricValues,
+    NormalizedMetricQuery,
+} from '../../core/schema.ts'
 import { isRecord } from '../../core/shared.ts'
 import { parseTimestamp } from '../../core/time.ts'
 import { formatZonedDate, isZonedBoundary, zonedTime } from '../../core/zoned.ts'
-import {
-    defineMetricAdapter,
-    type CanonicalWhere,
-    type DimensionValue,
-    type MetricAdapterOutput,
-    type MetricHistoryOptions,
-    type MetricPoint,
-    type MetricValues,
-    type NormalizedMetricQuery,
-} from '../../metrics/index.ts'
 import { fetchWithRetry } from '../shared/fetch-with-retry.ts'
 import { alpha2Country, alpha3Country } from './countries.ts'
 
@@ -30,17 +30,23 @@ const sourceTimezone = 'America/Los_Angeles'
 type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 type DataState = 'all' | 'final' | 'hourly_all'
 
+/** The options of `googleSearchConsole`. */
 export interface GoogleSearchConsoleOptions {
     advanced?: {
         /** The most rows one query reads across Search Console pages. Defaults to 250,000. */
         maxRows?: number
     }
     auth: {
+        /** Return an OAuth access token with the `webmasters.readonly` scope. */
         getAccessToken(): Promise<string> | string
     }
+    /** `final` (default) excludes fresh data; `all` includes it; `hourly_all` enables hourly rows. */
     dataState?: DataState
     fetch?: Fetch
-    /** History capture. Defaults to daily `clicks`, `impressions`, and `ctr` in Pacific time. */
+    /**
+     * History capture. Defaults to `clicks`, `impressions`, and `ctr` in Pacific day buckets, plus
+     * hour buckets with `dataState: 'hourly_all'`.
+     */
     history?: false | MetricHistoryOptions
     /** The Search Console property, such as `sc-domain:example.com`. */
     property: string
@@ -60,7 +66,7 @@ interface SearchAnalyticsResult {
     aggregateRow?: SearchAnalyticsRow
     executionLimited: boolean
     metadata?: Record<string, unknown>
-    points?: MetricPoint[]
+    rows?: MetricRow[]
 }
 
 const filterOperators: Partial<Record<string, string>> = {
@@ -69,20 +75,25 @@ const filterOperators: Partial<Record<string, string>> = {
     ne: 'notEquals',
 }
 
+/**
+ * Query Search Console search analytics. Days are Pacific days; other time zones and unaligned
+ * ranges are widened to whole Pacific days with an `INSIGHT_W6006` warning.
+ */
 export const googleSearchConsole = (options: GoogleSearchConsoleOptions) =>
     ({
         adapters: { searchAnalytics: searchAnalyticsAdapter(options) },
         id: 'google-search-console',
+        validate: () =>
+            typeof options.property === 'string' && options.property.length > 0
+                ? []
+                : [missingConfiguration('Google Search Console requires property')],
     }) as const
 
 const searchAnalyticsAdapter = (options: GoogleSearchConsoleOptions) => {
     // JavaScript callers can omit the typed callback; fail before any query is planned.
     const auth: Partial<GoogleSearchConsoleOptions['auth']> | undefined = options.auth
     if (typeof auth?.getAccessToken !== 'function') {
-        throw new InsightError(
-            'CONFIGURATION_MISSING',
-            'Google Search Console requires auth.getAccessToken',
-        )
+        throw missingConfiguration('Google Search Console requires auth.getAccessToken')
     }
     const fetcher = options.fetch ?? globalThis.fetch
     const dataState = options.dataState ?? 'final'
@@ -92,33 +103,55 @@ const searchAnalyticsAdapter = (options: GoogleSearchConsoleOptions) => {
     }
     return defineMetricAdapter({
         dimensions: {
-            country: { operators: ['eq', 'ne'], type: 'string' },
-            date: { operators: [], type: 'date' },
-            device: { operators: ['eq', 'ne'], type: 'string' },
-            hour: { operators: [], type: 'datetime' },
-            page: { operators: ['eq', 'ne', 'contains'], type: 'string' },
-            query: { operators: ['eq', 'ne', 'contains'], type: 'string' },
-            searchAppearance: { operators: ['eq', 'ne'], type: 'string' },
+            /** Searcher country as an ISO 3166-1 alpha-2 code, such as `JP`; `null` when it has none. */
+            country: {
+                description:
+                    'Searcher country as an ISO 3166-1 alpha-2 code; null when it has none',
+                nullable: true,
+                operators: ['eq', 'ne'],
+                type: 'string',
+            },
+            /** Searcher device: `DESKTOP`, `MOBILE`, or `TABLET`. */
+            device: {
+                description: 'Searcher device: DESKTOP, MOBILE, or TABLET',
+                operators: ['eq', 'ne'],
+                type: 'string',
+            },
+            /** The canonical URL shown in results. */
+            page: {
+                description: 'The canonical URL shown in results',
+                operators: ['eq', 'ne', 'contains'],
+                type: 'string',
+            },
+            /** The search query. Anonymized queries are omitted by Search Console. */
+            query: {
+                description: 'The search query; Search Console omits anonymized queries',
+                operators: ['eq', 'ne', 'contains'],
+                type: 'string',
+            },
+            /** The search result feature, such as `AMP_BLUE_LINK`. */
+            searchAppearance: {
+                description: 'The search result feature',
+                operators: ['eq', 'ne'],
+                type: 'string',
+            },
         },
         async execute(query, { signal }) {
             const dimensions = rowDimensions(query)
-            validate(query, dimensions, dataState)
+            validate(query, dataState)
             const filters = compileFilters(query.where)
             const accessToken = await options.auth.getAccessToken()
             if (typeof accessToken !== 'string' || accessToken.length === 0) {
-                throw new InsightError(
-                    'CONFIGURATION_MISSING',
-                    'Google Search Console returned no access token',
-                )
+                throw missingConfiguration('Google Search Console returned no access token')
             }
             const run = (
                 requestDimensions: readonly string[],
                 requestedRows: number,
-                collectPoints: boolean,
+                collectRows: boolean,
             ) =>
                 searchAnalytics({
                     accessToken,
-                    collectPoints,
+                    collectRows,
                     dataState,
                     dimensions: requestDimensions,
                     fetcher,
@@ -130,53 +163,87 @@ const searchAnalyticsAdapter = (options: GoogleSearchConsoleOptions) => {
                     ...(signal ? { signal } : {}),
                 })
             const [aggregate, grouped] = await Promise.all([
-                query.projection === 'rows' ? undefined : run([], 1, false),
-                query.projection === 'aggregate'
-                    ? undefined
-                    : run(dimensions, query.limit ?? Number.POSITIVE_INFINITY, true),
+                query.include.aggregate ? run([], 1, false) : undefined,
+                query.include.rows
+                    ? run(
+                          dimensions,
+                          nativeOrder(query)
+                              ? (query.limit ?? Number.POSITIVE_INFINITY)
+                              : Number.POSITIVE_INFINITY,
+                          true,
+                      )
+                    : undefined,
             ])
-            return report(query, dimensions, aggregate, grouped)
+            return report(query, aggregate, grouped)
         },
-        history: options.history ?? { timezone: sourceTimezone },
+        history: options.history ?? {
+            grains: dataState === 'hourly_all' ? ['day', 'hour'] : ['day'],
+            timezone: sourceTimezone,
+        },
         metrics: {
-            averagePosition: { aggregation: 'mean', unit: '{position}' },
-            clicks: { aggregation: 'sum', unit: '{click}' },
+            /** Average top position of the site in results. Not additive. */
+            averagePosition: {
+                aggregation: 'mean',
+                description: 'Average top position of the site in results',
+                unit: '{position}',
+            },
+            /** Clicks from Google Search results. Additive. */
+            clicks: {
+                aggregation: 'sum',
+                description: 'Clicks from Google Search results',
+                sortable: true,
+                unit: '{click}',
+            },
+            /** Click-through rate: clicks divided by impressions. */
             ctr: {
                 aggregation: { denominator: 'impressions', kind: 'ratio', numerator: 'clicks' },
+                description: 'Click-through rate: clicks divided by impressions',
                 unit: '1',
             },
-            impressions: { aggregation: 'sum', unit: '{impression}' },
+            /** Times a result of the site appeared in Google Search. Additive. */
+            impressions: {
+                aggregation: 'sum',
+                description: 'Times a result of the site appeared in Google Search',
+                unit: '{impression}',
+            },
         },
     })
 }
 
+/** Search Console grouping: `date` or `hour` first when the query has a grain. */
 const rowDimensions = (query: NormalizedMetricQuery): readonly string[] => {
-    if (query.projection === 'aggregate') return []
-    const timeDim = query.grain === 'hour' ? 'hour' : 'date'
-    if (query.grain === 'auto' && !query.dimensions.includes(timeDim)) return query.dimensions
-    return [timeDim, ...query.dimensions.filter((dimension) => dimension !== timeDim)]
+    if (!query.include.rows) return []
+    if (query.grain === undefined) return query.dimensions
+    return [query.grain === 'hour' ? 'hour' : 'date', ...query.dimensions]
 }
 
-const validate = (
-    query: NormalizedMetricQuery,
-    dimensions: readonly string[],
-    dataState: DataState,
-): void => {
-    const hourly = dimensions.includes('hour')
-    if (hourly && dataState !== 'hourly_all') {
-        throw unsupported('The hour dimension requires dataState: hourly_all')
+/** Search Console returns rows by clicks, descending; other orders need every row in memory. */
+const nativeOrder = (query: NormalizedMetricQuery): boolean =>
+    query.orderBy === undefined ||
+    (query.orderBy.length === 1 &&
+        query.orderBy[0]!.field === 'clicks' &&
+        query.orderBy[0]!.direction === 'desc')
+
+const validate = (query: NormalizedMetricQuery, dataState: DataState): void => {
+    if (!query.include.rows || query.grain === undefined) {
+        // Aggregates ignore the grain.
+    } else if (query.grain === 'hour') {
+        if (dataState !== 'hourly_all') {
+            throw unsupported('Hourly Search Console rows require dataState: hourly_all')
+        }
+    } else if (query.grain !== 'day') {
+        throw unsupported('Search Console rows support only day and hour grains')
     }
-    if (hourly && query.grain !== 'auto' && query.grain !== 'hour') {
-        throw unsupported('The hour dimension supports only hourly Search Console rows')
-    }
-    if (dimensions.includes('date') && !hourly && query.grain !== 'auto' && query.grain !== 'day') {
-        throw unsupported('The date dimension supports only daily Search Console rows')
+    if (query.include.rows && !nativeOrder(query) && query.limit !== undefined) {
+        throw unsupported(
+            'Search Console orders rows by clicks, descending; other orders cannot combine with limit',
+        )
     }
 }
 
 const searchAnalytics = async (options: {
     accessToken: string
-    collectPoints: boolean
+    collectRows: boolean
     dataState: DataState
     dimensions: readonly string[]
     fetcher: Fetch
@@ -187,7 +254,7 @@ const searchAnalytics = async (options: {
     requestedRows: number
     signal?: AbortSignal
 }): Promise<SearchAnalyticsResult> => {
-    const { collectPoints, dimensions, query } = options
+    const { collectRows, dimensions, query } = options
     const dimensionCount = dimensions.length
     const timeIndex = dimensions.findIndex(
         (dimension) => dimension === 'date' || dimension === 'hour',
@@ -215,7 +282,7 @@ const searchAnalytics = async (options: {
         authorization: `Bearer ${options.accessToken}`,
         'content-type': 'application/json',
     }
-    const points: MetricPoint[] | undefined = collectPoints ? [] : undefined
+    const rows: MetricRow[] | undefined = collectRows ? [] : undefined
     let aggregateRow: SearchAnalyticsRow | undefined
     let metadata: Record<string, unknown> | undefined
     let fetchedRows = 0
@@ -224,20 +291,25 @@ const searchAnalytics = async (options: {
         const rowLimit = Math.min(pageSize, rowCount - fetchedRows)
         // Each page offset depends on the previous page, so pages are read in order.
         // oxlint-disable-next-line no-await-in-loop
-        const response = await fetchWithRetry(options.fetcher, url, {
-            body: JSON.stringify({
-                dataState: options.dataState,
-                dimensions,
-                endDate,
-                rowLimit,
-                startDate,
-                startRow: fetchedRows,
-                ...options.filters,
-            }),
-            headers,
-            method: 'POST',
-            ...(options.signal ? { signal: options.signal } : {}),
-        })
+        const response = await fetchWithRetry(
+            options.fetcher,
+            url,
+            {
+                body: JSON.stringify({
+                    dataState: options.dataState,
+                    dimensions,
+                    endDate,
+                    rowLimit,
+                    startDate,
+                    startRow: fetchedRows,
+                    ...options.filters,
+                }),
+                headers,
+                method: 'POST',
+                ...(options.signal ? { signal: options.signal } : {}),
+            },
+            { provider: 'google-search-console' },
+        )
         // oxlint-disable-next-line no-await-in-loop
         const payload = await readJson(response)
         if (!response.ok) throw apiError(payload, response.status)
@@ -265,7 +337,7 @@ const searchAnalytics = async (options: {
                 if (cached.ms < from || cached.ms >= to) continue
                 timeIso = cached.iso
             }
-            if (!points) {
+            if (!rows) {
                 aggregateRow ??= raw
                 continue
             }
@@ -281,19 +353,19 @@ const searchAnalytics = async (options: {
                             ? raw.impressions
                             : raw.ctr
             }
-            let pointDimensions: Record<string, DimensionValue> | undefined
+            let rowDimensionValues: Record<string, DimensionValue> | undefined
             if (dimSpecCount > 0) {
-                pointDimensions = {}
+                rowDimensionValues = {}
                 for (let d = 0; d < dimSpecCount; d += 1) {
                     const spec = dimSpecs[d]!
                     const value = keys[spec.index]!
-                    pointDimensions[spec.name] = spec.isCountry ? alpha2Country(value) : value
+                    rowDimensionValues[spec.name] = spec.isCountry ? alpha2Country(value) : value
                 }
             }
-            points.push({
-                ...(pointDimensions ? { dimensions: pointDimensions } : {}),
+            rows.push({
+                ...(rowDimensionValues ? { dimensions: rowDimensionValues } : {}),
+                metrics: values,
                 ...(timeIso !== undefined ? { time: timeIso } : {}),
-                values,
             })
         }
         if (isRecord(payload) && isRecord(payload.metadata)) metadata = payload.metadata
@@ -304,7 +376,7 @@ const searchAnalytics = async (options: {
         executionLimited:
             fetchedRows === options.maxRows && options.requestedRows > options.maxRows,
         ...(metadata ? { metadata } : {}),
-        ...(points ? { points } : {}),
+        ...(rows ? { rows } : {}),
     }
 }
 
@@ -361,12 +433,10 @@ const andLeaves = (filter: CanonicalWhere): Extract<CanonicalWhere, { field: str
 
 const report = (
     query: NormalizedMetricQuery,
-    dimensions: readonly string[],
     aggregate: SearchAnalyticsResult | undefined,
     grouped: SearchAnalyticsResult | undefined,
 ): MetricAdapterOutput => {
-    const hourly = dimensions.includes('hour')
-    const unit = hourly ? 'hour' : 'day'
+    const unit = query.include.rows && query.grain === 'hour' ? 'hour' : 'day'
     const exact =
         isZonedBoundary(Date.parse(query.time.from), unit, sourceTimezone) &&
         isZonedBoundary(Date.parse(query.time.to), unit, sourceTimezone)
@@ -375,7 +445,7 @@ const report = (
         ...(grouped
             ? [
                   {
-                      code: 'google-search-console-top-rows',
+                      code: 'INSIGHT_W6004',
                       message: 'Search Analytics returns top rows and does not guarantee every row',
                   },
               ]
@@ -384,7 +454,7 @@ const report = (
             ? []
             : [
                   {
-                      code: 'google-search-console-incomplete-data',
+                      code: 'INSIGHT_W6003',
                       message: `Search Console data is incomplete from ${provisionalFrom}`,
                   },
               ]),
@@ -392,7 +462,7 @@ const report = (
             ? []
             : [
                   {
-                      code: 'google-search-console-timezone',
+                      code: 'INSIGHT_W6005',
                       message: `Search Console days use ${sourceTimezone} regardless of the requested timezone`,
                   },
               ]),
@@ -400,7 +470,7 @@ const report = (
             ? []
             : [
                   {
-                      code: 'google-search-console-range-expanded',
+                      code: 'INSIGHT_W6006',
                       message:
                           'Search Console reports whole Pacific days; the range was expanded to the days it overlaps',
                   },
@@ -408,7 +478,7 @@ const report = (
         ...(grouped?.executionLimited
             ? [
                   {
-                      code: 'execution-limit',
+                      code: 'INSIGHT_W6002',
                       message: 'Search Console reached the row limit; results may be incomplete',
                   },
               ]
@@ -419,9 +489,7 @@ const report = (
             ...(provisionalFrom === undefined ? {} : { freshness: { provisionalFrom } }),
             temporal: {
                 bucketTimezone: sourceTimezone,
-                ...(query.projection !== 'aggregate' && query.grain !== 'auto'
-                    ? { grain: query.grain }
-                    : {}),
+                ...(query.include.rows && query.grain !== undefined ? { grain: query.grain } : {}),
                 sourceTimezone,
             },
         },
@@ -430,8 +498,14 @@ const report = (
             ...(grouped || provisionalFrom ? { partial: true } : {}),
             ...(warnings.length > 0 ? { warnings } : {}),
         },
-        ...(aggregate ? { values: aggregateValues(query.metrics, aggregate.aggregateRow) } : {}),
-        ...(grouped?.points ? { points: grouped.points } : {}),
+        ...(aggregate ? { aggregate: aggregateValues(query.metrics, aggregate.aggregateRow) } : {}),
+        ...(grouped?.rows
+            ? {
+                  rows: nativeOrder(query)
+                      ? grouped.rows
+                      : sortRows(grouped.rows, query.orderBy ?? []),
+              }
+            : {}),
     }
 }
 

@@ -1,4 +1,4 @@
-import { createHistory } from 'insight-ts/history'
+import { historyPlugin } from 'insight-ts/history'
 
 const items = new Map<string, unknown>()
 const storage = {
@@ -8,5 +8,5 @@ const storage = {
 }
 
 Object.assign(globalThis, {
-    __insightBundleFixture: createHistory({ storage }),
+    __insightBundleFixture: historyPlugin({ storage }),
 })

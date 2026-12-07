@@ -7,5 +7,10 @@ export default defineConfig({
             '**/dist/**',
             ...(process.env.INSIGHT_LIVE === '1' ? [] : ['test/live.*.test.ts']),
         ],
+        typecheck: {
+            enabled: true,
+            include: ['test/**/*.test-d.ts'],
+            tsconfig: './tsconfig.json',
+        },
     },
 })

@@ -1,5 +1,5 @@
-import { createOpenTelemetryInstrumentation } from 'insight-ts/opentelemetry'
+import { otelPlugin } from 'insight-ts/opentelemetry'
 
 Object.assign(globalThis, {
-    __insightBundleFixture: createOpenTelemetryInstrumentation(),
+    __insightBundleFixture: otelPlugin(),
 })

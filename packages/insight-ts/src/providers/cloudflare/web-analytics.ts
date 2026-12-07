@@ -1,20 +1,22 @@
+import { defineMetricAdapter, type MetricHistoryOptions } from '../../core/adapter.ts'
 import { unsupported } from '../../core/errors.ts'
+import { sortRows } from '../../core/rows.ts'
+import type {
+    CanonicalWhere,
+    Grain,
+    MetricAdapterOutput,
+    MetricRow,
+    MetricValues,
+    NormalizedMetricQuery,
+} from '../../core/schema.ts'
 import { isRecord } from '../../core/shared.ts'
 import { utcBucketStart } from '../../core/time.ts'
-import {
-    defineMetricAdapter,
-    type CanonicalWhere,
-    type MetricAdapterOutput,
-    type MetricHistoryOptions,
-    type MetricPoint,
-    type MetricValues,
-    type NormalizedMetricQuery,
-} from '../../metrics/index.ts'
 import { fetchWithRetry } from '../shared/fetch-with-retry.ts'
 import {
     apiError,
     captureResult,
     createBatcher,
+    credentialDiagnostics,
     dimensionValue,
     graphqlEndpoint,
     graphqlErrors,
@@ -25,17 +27,20 @@ import {
     requireCredentials,
     requireUtc,
     rowDimensions,
-    sampledQuality,
+    partialError,
     utcTimestamp,
+    withSampling,
     type CloudflareCredentials,
     type GraphQLErrorShape,
 } from './shared.ts'
 
+/** The options of `cloudflareWebAnalytics`. The API token needs Account Analytics Read. */
 export interface CloudflareWebAnalyticsOptions extends CloudflareCredentials {
-    /** History capture for this adapter. Defaults to daily `pageViews` and `visits`. */
+    /** History capture. Defaults to `pageViews` and `visits` in UTC day and hour buckets. */
     history?: false | MetricHistoryOptions
     /** Limit results to one hostname of the site. */
     host?: string
+    /** The Web Analytics site tag from the Cloudflare dashboard. */
     siteTag: string
 }
 
@@ -49,6 +54,11 @@ const dimensionFields: ReadonlyMap<string, string> = new Map([
     ['os', 'userAgentOS'],
     ['path', 'requestPath'],
     ['referer', 'refererHost'],
+])
+
+const metricFields: ReadonlyMap<string, string> = new Map([
+    ['pageViews', 'count'],
+    ['visits', 'sum_visits'],
 ])
 
 interface WebAnalyticsRow {
@@ -65,16 +75,25 @@ interface WebAnalyticsRequest {
     includeAggregate: boolean
     includeRows: boolean
     nativeLimit: number
+    orderBy: readonly string[]
     query: NormalizedMetricQuery
+    /** Day rows summed into week, month, or year buckets after the request. */
+    rollup: boolean
     timeField?: string
 }
 
-const stringDimension = { operators: ['eq', 'ne', 'in', 'notIn'], type: 'string' } as const
+const stringDimension = (description: string) =>
+    ({ description, operators: ['eq', 'ne', 'in', 'notIn'], type: 'string' }) as const
 
+/**
+ * Query Cloudflare Web Analytics page views and visits through the GraphQL Analytics API.
+ * Credentials are read on each request; `insight.validateConfig()` reports missing ones.
+ */
 export const cloudflareWebAnalytics = (options: CloudflareWebAnalyticsOptions) =>
     ({
         adapters: { webAnalytics: webAnalyticsAdapter(options) },
         id: 'cloudflare-web-analytics',
+        validate: () => credentialDiagnostics(options, 'Web Analytics'),
     }) as const
 
 export type CloudflareWebAnalyticsProvider = ReturnType<typeof cloudflareWebAnalytics>
@@ -84,16 +103,21 @@ const webAnalyticsAdapter = (options: CloudflareWebAnalyticsOptions) => {
     const batch = createBatcher<WebAnalyticsRequest, MetricAdapterOutput>(
         async (requests, signal) => {
             const { accountId, apiToken } = requireCredentials(options, 'Web Analytics')
-            const response = await fetchWithRetry(fetcher, graphqlEndpoint, {
-                body: JSON.stringify(graphqlBody(accountId, requests)),
-                headers: {
-                    accept: 'application/json',
-                    authorization: `Bearer ${apiToken}`,
-                    'content-type': 'application/json',
+            const response = await fetchWithRetry(
+                fetcher,
+                graphqlEndpoint,
+                {
+                    body: JSON.stringify(graphqlBody(accountId, requests)),
+                    headers: {
+                        accept: 'application/json',
+                        authorization: `Bearer ${apiToken}`,
+                        'content-type': 'application/json',
+                    },
+                    method: 'POST',
+                    ...(signal ? { signal } : {}),
                 },
-                method: 'POST',
-                ...(signal ? { signal } : {}),
-            })
+                { provider: 'cloudflare' },
+            )
             const payload = await readJson(response, 'Cloudflare GraphQL')
             if (!response.ok) {
                 throw apiError(payload, response.status, 'Cloudflare GraphQL request failed')
@@ -113,32 +137,35 @@ const webAnalyticsAdapter = (options: CloudflareWebAnalyticsOptions) => {
 
     return defineMetricAdapter({
         dimensions: {
-            browser: stringDimension,
-            country: stringDimension,
-            device: stringDimension,
-            host: stringDimension,
-            os: stringDimension,
-            path: stringDimension,
-            referer: stringDimension,
-            time: { operators: [], type: 'datetime' },
+            /** Browser family from the User-Agent, such as `Chrome`. */
+            browser: stringDimension('Browser family from the User-Agent'),
+            /** Visitor country as an ISO 3166-1 alpha-2 code, such as `JP`. */
+            country: stringDimension('Visitor country as an ISO 3166-1 alpha-2 code'),
+            /** Device type: `desktop`, `mobile`, or `tablet`. */
+            device: stringDimension('Device type: desktop, mobile, or tablet'),
+            /** Hostname of the page. */
+            host: stringDimension('Hostname of the page'),
+            /** Operating system from the User-Agent. */
+            os: stringDimension('Operating system from the User-Agent'),
+            /** URL path of the page, without the query string. */
+            path: stringDimension('URL path of the page, without the query string'),
+            /** Hostname of the referring page. */
+            referer: stringDimension('Hostname of the referring page'),
         },
         execute(query, { signal }) {
             requireCredentials(options, 'Web Analytics')
             requireUtc(query, 'Web Analytics')
-            const includeAggregate = query.projection !== 'rows'
-            const includeRows = query.projection !== 'aggregate'
-            const dimensions = rowDimensions(query)
+            const includeRows = query.include.rows
             const timeField =
-                includeRows && dimensions.includes('time') ? timeFieldFor(query.grain) : undefined
-            const nativeLimit =
-                timeField === 'date' && query.grain !== 'auto' && query.grain !== 'day'
-                    ? maximumRows
-                    : Math.min((includeRows ? query.limit : undefined) ?? maximumRows, maximumRows)
+                includeRows && query.grain !== undefined ? timeFieldFor(query.grain) : undefined
+            const rollup =
+                includeRows &&
+                (query.grain === 'week' || query.grain === 'month' || query.grain === 'year')
             const providerFilter = compileFilter(query.where)
             return batch(
                 {
                     batchKey: 'webAnalytics',
-                    dimensions,
+                    dimensions: rowDimensions(query),
                     filter: {
                         AND: [
                             {
@@ -150,21 +177,53 @@ const webAnalyticsAdapter = (options: CloudflareWebAnalyticsOptions) => {
                             ...(providerFilter === undefined ? [] : [providerFilter]),
                         ],
                     },
-                    includeAggregate,
+                    includeAggregate: query.include.aggregate,
                     includeRows,
-                    nativeLimit,
+                    // Rolled-up buckets need every day row before limit and order apply.
+                    nativeLimit: rollup
+                        ? maximumRows
+                        : Math.min(query.limit ?? maximumRows, maximumRows),
+                    orderBy: rollup ? ['date_ASC'] : nativeOrder(query, timeField),
                     query,
+                    rollup,
                     ...(timeField ? { timeField } : {}),
                 },
                 signal,
             )
         },
-        history: options.history ?? {},
+        history: options.history ?? { grains: ['day', 'hour'] },
         metrics: {
-            pageViews: { aggregation: 'sum', unit: '{view}' },
-            visits: { aggregation: 'sum', unit: '{visit}' },
+            /** Page loads counted by Web Analytics. Additive across rows and time. */
+            pageViews: {
+                aggregation: 'sum',
+                description: 'Page loads counted by Web Analytics',
+                sortable: true,
+                unit: '{view}',
+            },
+            /** Visits: page loads whose referrer is another host or empty. Additive. */
+            visits: {
+                aggregation: 'sum',
+                description: 'Page loads whose referrer is another host or empty',
+                sortable: true,
+                unit: '{visit}',
+            },
         },
     })
+}
+
+/** Cloudflare orders rows natively; time breaks ties and orders time series by default. */
+const nativeOrder = (query: NormalizedMetricQuery, timeField: string | undefined): string[] => {
+    const time = timeField === undefined ? [] : [`${timeField}_ASC`]
+    if (query.orderBy === undefined) {
+        return time.length > 0 ? time : [`${metricFields.get(query.metrics[0]!)!}_DESC`]
+    }
+    return [
+        ...query.orderBy.map(
+            ({ direction, field }) =>
+                `${metricFields.get(field) ?? dimensionFields.get(field)!}_${direction === 'asc' ? 'ASC' : 'DESC'}`,
+        ),
+        ...time,
+    ]
 }
 
 const graphqlBody = (
@@ -200,7 +259,14 @@ const graphqlBody = (
 }
 
 const selection = (
-    { dimensions: requestDimensions, includeRows, query, timeField }: WebAnalyticsRequest,
+    {
+        dimensions: requestDimensions,
+        includeAggregate,
+        includeRows,
+        orderBy,
+        query,
+        timeField,
+    }: WebAnalyticsRequest,
     filterVariable: string,
     limitVariable: string,
     prefix: string,
@@ -216,24 +282,17 @@ const selection = (
         ...(query.metrics.includes('pageViews') ? ['count'] : []),
         ...(query.metrics.includes('visits') ? ['sum { visits }'] : []),
     ].join('\n')
-    const orderBy =
-        timeField === undefined
-            ? query.metrics[0] === 'visits'
-                ? 'sum_visits_DESC'
-                : 'count_DESC'
-            : `${timeField}_ASC`
     const fields = `${metrics}
         avg { sampleInterval }`
     const aggregateAlias = prefix ? `${prefix}Aggregate` : 'aggregate'
     const rowsAlias = prefix ? `${prefix}Rows` : 'rows'
-    const aggregate =
-        query.projection === 'rows'
-            ? ''
-            : `${aggregateAlias}: rumPageloadEventsAdaptiveGroups(filter: ${filterVariable}, limit: 1) {
+    const aggregate = includeAggregate
+        ? `${aggregateAlias}: rumPageloadEventsAdaptiveGroups(filter: ${filterVariable}, limit: 1) {
         ${fields}
       }`
+        : ''
     const rows = includeRows
-        ? `${rowsAlias}: rumPageloadEventsAdaptiveGroups(filter: ${filterVariable}, limit: ${limitVariable}, orderBy: [${orderBy}]) {
+        ? `${rowsAlias}: rumPageloadEventsAdaptiveGroups(filter: ${filterVariable}, limit: ${limitVariable}, orderBy: [${orderBy.join(', ')}]) {
         ${fields}
         ${dimensions.length === 0 ? '' : `dimensions { ${dimensions} }`}
       }`
@@ -290,67 +349,73 @@ const report = (
     for (const row of [...(aggregateRows ?? []), ...input]) {
         maxInterval = Math.max(maxInterval, number(row.avg?.sampleInterval) ?? 1)
     }
-    const truncated = input.length === request.nativeLimit
+    // A caller's own limit is not a truncation; the Provider's row cap is.
+    const truncated = request.nativeLimit === maximumRows && input.length === maximumRows
     const warnings = [
-        ...requestErrors.map((error) => ({
-            code: String(error.extensions?.code ?? error.code ?? 'cloudflare-graphql-error'),
-            message: error.message ?? 'Cloudflare returned a GraphQL error',
-        })),
+        ...requestErrors.map((error) => partialError('GraphQL', error)),
         ...(truncated
             ? [
                   {
-                      code: 'cloudflare-row-limit',
-                      message: `Cloudflare returned the maximum ${request.nativeLimit} rows; results may be incomplete`,
+                      code: 'INSIGHT_W6002',
+                      message: `Cloudflare returned its maximum of ${maximumRows} rows; rows may be missing`,
                   },
               ]
             : []),
     ]
-    const timed = request.dimensions.includes('time')
-    const dimensions = request.dimensions.filter((dimension) => dimension !== 'time')
-    const points = request.includeRows
-        ? rollup(request, input)
-              .slice(0, query.limit)
-              .map((row): MetricPoint => {
-                  const pointDimensions =
-                      dimensions.length === 0
-                          ? undefined
-                          : Object.fromEntries(
-                                dimensions.map((d) => [d, dimensionValue(row.dimensions?.[d])]),
-                            )
-                  return {
-                      ...(timed ? { time: utcTimestamp(row.dimensions?.time) } : {}),
-                      ...(pointDimensions ? { dimensions: pointDimensions } : {}),
-                      values: metricValues(query.metrics, row),
-                  }
-              })
-        : undefined
+    const timed = query.grain !== undefined
+    const resultRows = request.includeRows ? resultRowsOf(request, input, timed) : undefined
     return {
-        ...reportMeta(query, {
-            ...sampledQuality(maxInterval),
-            ...(requestErrors.length > 0 || truncated ? { partial: true } : {}),
-            ...(warnings.length > 0 ? { warnings } : {}),
-        }),
+        ...reportMeta(
+            query,
+            withSampling(maxInterval, {
+                ...(requestErrors.length > 0 || truncated ? { partial: true } : {}),
+                ...(warnings.length > 0 ? { warnings } : {}),
+            }),
+        ),
         ...(request.includeAggregate
-            ? { values: sumMetrics(query.metrics, aggregateRows ?? []) }
+            ? { aggregate: sumMetrics(query.metrics, aggregateRows ?? []) }
             : {}),
-        ...(points ? { points } : {}),
+        ...(resultRows ? { rows: resultRows } : {}),
     }
 }
 
+const resultRowsOf = (
+    request: WebAnalyticsRequest,
+    input: readonly WebAnalyticsRow[],
+    timed: boolean,
+): MetricRow[] => {
+    const { query } = request
+    const grain = query.grain
+    const rolled =
+        request.rollup && (grain === 'week' || grain === 'month' || grain === 'year')
+            ? rollup(request.dimensions, input, grain)
+            : input
+    const rows = rolled.map((row): MetricRow => ({
+        ...(query.dimensions.length > 0
+            ? {
+                  dimensions: Object.fromEntries(
+                      query.dimensions.map((d) => [d, dimensionValue(row.dimensions?.[d])]),
+                  ),
+              }
+            : {}),
+        metrics: metricValues(query.metrics, row),
+        ...(timed ? { time: utcTimestamp(row.dimensions?.time) } : {}),
+    }))
+    const ordered = request.rollup && query.orderBy ? sortRows(rows, query.orderBy) : rows
+    return ordered.slice(0, query.limit)
+}
+
 /** Cloudflare has day buckets at most, so week, month, and year rows are summed here. */
-const rollup = (request: WebAnalyticsRequest, rows: WebAnalyticsRow[]): WebAnalyticsRow[] => {
-    const grain = request.query.grain
-    if (
-        !request.dimensions.includes('time') ||
-        (grain !== 'week' && grain !== 'month' && grain !== 'year')
-    ) {
-        return rows
-    }
+const rollup = (
+    requestDimensions: readonly string[],
+    rows: readonly WebAnalyticsRow[],
+    grain: Extract<Grain, 'week' | 'month' | 'year'>,
+): WebAnalyticsRow[] => {
     const groups = new Map<string, WebAnalyticsRow>()
     for (const row of rows) {
         const time = utcBucketStart(Date.parse(utcTimestamp(row.dimensions?.time)), grain)
         const dimensions: Record<string, unknown> = { ...row.dimensions, time }
-        const key = JSON.stringify(request.dimensions.map((dimension) => dimensions[dimension]))
+        const key = JSON.stringify(requestDimensions.map((dimension) => dimensions[dimension]))
         const existing = groups.get(key)
         groups.set(key, {
             count: (number(existing?.count) ?? 0) + (number(row.count) ?? 0),
@@ -381,7 +446,7 @@ const sumMetrics = (metrics: readonly string[], rows: readonly WebAnalyticsRow[]
     return values
 }
 
-const timeFieldFor = (grain: NormalizedMetricQuery['grain']): string =>
+const timeFieldFor = (grain: Grain): string =>
     grain === 'minute' ? 'datetimeMinute' : grain === 'hour' ? 'datetimeHour' : 'date'
 
 const filterSuffixes: Partial<Record<string, string>> = {

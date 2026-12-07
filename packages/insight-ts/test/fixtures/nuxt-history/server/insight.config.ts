@@ -1,4 +1,5 @@
-import { defineInsightConfig, defineProvider, type Event } from 'insight-ts'
+import { defineInsightConfig, defineProvider } from 'insight-ts'
+import { eventsPlugin, type Event } from 'insight-ts/events'
 import { defineMetricAdapter } from 'insight-ts/metrics'
 
 const day = 86_400_000
@@ -8,7 +9,18 @@ export const delivered: Event[] = []
 export const executions: string[] = []
 
 export default defineInsightConfig({
-    events: { deploy: true },
+    plugins: [
+        eventsPlugin({
+            destinations: [
+                {
+                    track(event) {
+                        delivered.push(event)
+                    },
+                },
+            ],
+            events: { deploy: true },
+        }),
+    ],
     scopes: {
         // On day N of a month the fixture serves N requests.
         analytics: [
@@ -17,38 +29,24 @@ export default defineInsightConfig({
                     traffic: defineMetricAdapter({
                         execute(query) {
                             executions.push(query.time.from)
-                            const points = []
+                            const rows = []
                             const to = Date.parse(query.time.to)
                             for (let time = Date.parse(query.time.from); time < to; time += day) {
-                                const requests = new Date(time).getUTCDate()
-                                points.push({
+                                rows.push({
+                                    metrics: { requests: new Date(time).getUTCDate() },
                                     time: new Date(time).toISOString(),
-                                    values: { requests },
                                 })
                             }
-                            const requests = points.reduce(
-                                (sum, point) => sum + point.values.requests,
+                            const requests = rows.reduce(
+                                (sum, row) => sum + row.metrics.requests,
                                 0,
                             )
-                            return { points, values: { requests } }
+                            return { aggregate: { requests }, ...(query.grain ? { rows } : {}) }
                         },
-                        history: {},
-                        metrics: {
-                            requests: { aggregation: 'sum' },
-                        },
+                        metrics: { requests: { aggregation: 'sum' } },
                     }),
                 },
                 id: 'analytics',
-            }),
-        ],
-        web: [
-            defineProvider({
-                events: {
-                    track(event) {
-                        delivered.push(event)
-                    },
-                },
-                id: 'web',
             }),
         ],
     },

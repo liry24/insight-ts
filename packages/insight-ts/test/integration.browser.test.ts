@@ -1,13 +1,13 @@
 import * as v from 'valibot'
 import { describe, expect, it, vi } from 'vitest'
 
+import { createInsight } from '../src/core/index.ts'
 import {
-    createInsight,
-    defineProvider,
+    eventsPlugin,
+    relayEvents,
     type EventDestination,
     type EventInputs,
-    relayEvents,
-} from '../src/core/index.ts'
+} from '../src/events/index.ts'
 import {
     createBrowserInsight,
     type BrowserInsightErrorContext,
@@ -94,7 +94,7 @@ describe('createBrowserInsight', () => {
 
         expect(send).toHaveBeenCalledOnce()
         expect(JSON.parse(requestBody(send, 0)).events).toHaveLength(2)
-        expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: 'INVALID_EVENT' }), {
+        expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: 'INSIGHT_E3001' }), {
             dropped: 1,
             reason: 'queue-overflow',
             retries: 0,
@@ -142,7 +142,7 @@ describe('createBrowserInsight', () => {
         })
 
         insight.track('signup', { plan: 'x'.repeat(100) })
-        expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: 'INVALID_EVENT' }), {
+        expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: 'INSIGHT_E3001' }), {
             dropped: 1,
             reason: 'event-too-large',
             retries: 0,
@@ -158,11 +158,11 @@ describe('createBrowserInsight', () => {
 
     it('rejects an invalid batch limit and a cross-origin relay', () => {
         expect(() => createBrowserInsight({ maxBatchSize: 101 })).toThrow(
-            expect.objectContaining({ code: 'CONFIGURATION_INVALID' }),
+            expect.objectContaining({ code: 'INSIGHT_C1002' }),
         )
         vi.stubGlobal('location', new URL('https://app.example/'))
         expect(() => createBrowserInsight({ endpoint: 'https://other.example/events' })).toThrow(
-            expect.objectContaining({ code: 'CONFIGURATION_INVALID' }),
+            expect.objectContaining({ code: 'INSIGHT_C1002' }),
         )
         vi.unstubAllGlobals()
     })
@@ -173,22 +173,14 @@ describe('relayEvents', () => {
     const setup = () => {
         const delivered = vi.fn<EventDestination['track']>()
         const insight = createInsight({
-            events,
-            scopes: {
-                production: [defineProvider({ events: { track: delivered }, id: 'production' })],
-                staging: [
-                    defineProvider({
-                        events: { track: vi.fn<EventDestination['track']>() },
-                        id: 'staging',
-                    }),
-                ],
-            },
+            plugins: [eventsPlugin({ destinations: [{ track: delivered }], events })],
+            providers: [],
         })
-        const relay = (request: Request) => relayEvents(request, insight.scope('production'))
+        const relay = (request: Request) => relayEvents(request, insight.events)
         return { delivered, relay }
     }
 
-    it('delivers a browser batch through server validation to the selected Scope', async () => {
+    it('delivers a browser batch through server validation to the destinations', async () => {
         const { delivered, relay } = setup()
         const send = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(
             (input, init) =>
@@ -263,21 +255,23 @@ describe('relayEvents', () => {
         expect(delivered).toHaveBeenCalledOnce()
     })
 
-    it('reports destination failure as 503 and rejects non-Insight clients', async () => {
+    it('reports destination failure as 503 and rejects anything but insight.events', async () => {
         const insight = createInsight({
-            events,
-            providers: [
-                defineProvider({
-                    events: { track: () => Promise.reject(new Error('down')) },
-                    id: 'events',
+            plugins: [
+                eventsPlugin({
+                    destinations: [{ track: () => Promise.reject(new Error('down')) }],
+                    events,
                 }),
             ],
+            providers: [],
         })
         const body = JSON.stringify({ events: [{ name: 'signup', properties: { plan: 'free' } }] })
 
-        await expect(relayEvents(post(body), insight)).resolves.toMatchObject({ status: 503 })
+        await expect(relayEvents(post(body), insight.events)).resolves.toMatchObject({
+            status: 503,
+        })
         await expect(relayEvents(post(body), { track: async () => {} })).rejects.toMatchObject({
-            code: 'CONFIGURATION_INVALID',
+            code: 'INSIGHT_C1002',
         })
     })
 })
