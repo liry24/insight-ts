@@ -73,8 +73,55 @@ export type CloudflareWorkersObservabilityProvider = ReturnType<
 
 const workersMetricsAdapter = (options: CloudflareWorkersObservabilityOptions) => {
     const batch = createBatcher<MetricRequest, MetricAdapterOutput>(async (requests, signal) => {
-        const response = await telemetryQuery(options, requests, signal)
-        return requests.map(({ query }) => captureResult(() => metricReport(query, response)))
+        // Group by granularity; aggregate-only requests hitchhike on the first timeseries group.
+        const groups = new Map<number, { indices: number[]; requests: MetricRequest[] }>()
+        const aggregateOnly: { index: number; request: MetricRequest }[] = []
+        for (const [index, request] of requests.entries()) {
+            if (request.granularity === undefined) {
+                aggregateOnly.push({ index, request })
+            } else {
+                const existing = groups.get(request.granularity)
+                if (existing) {
+                    existing.indices.push(index)
+                    existing.requests.push(request)
+                } else {
+                    groups.set(request.granularity, { indices: [index], requests: [request] })
+                }
+            }
+        }
+        const batches: { indices: number[]; requests: MetricRequest[] }[] = [...groups.values()]
+        if (aggregateOnly.length > 0) {
+            const target = batches[0]
+            if (target) {
+                for (const item of aggregateOnly) {
+                    target.indices.push(item.index)
+                    target.requests.push(item.request)
+                }
+            } else {
+                batches.push({
+                    indices: aggregateOnly.map((item) => item.index),
+                    requests: aggregateOnly.map((item) => item.request),
+                })
+            }
+        }
+        const results: PromiseSettledResult<MetricAdapterOutput>[] = []
+        await Promise.all(
+            batches.map(async (group) => {
+                try {
+                    const response = await telemetryQuery(options, group.requests, signal)
+                    for (const [position, index] of group.indices.entries()) {
+                        results[index] = captureResult(() =>
+                            metricReport(group.requests[position]!.query, response),
+                        )
+                    }
+                } catch (reason) {
+                    for (const index of group.indices) {
+                        results[index] = { reason, status: 'rejected' }
+                    }
+                }
+            }),
+        )
+        return results
     })
     return defineMetricAdapter({
         execute(query, { signal }) {
@@ -121,7 +168,6 @@ const metricRequest = (
             query.time.from,
             query.time.to,
             options.datasets ?? [],
-            granularity ?? null,
         ]),
         calculations,
         credentials,
@@ -143,12 +189,13 @@ const metricBody = (
             calculations.set(text(calculation.alias), calculation)
         }
     }
-    const rows = first.granularity !== undefined
+    const granularity = requests.find((request) => request.granularity !== undefined)?.granularity
+    const rows = granularity !== undefined
     return {
         chart: rows,
         chartType: rows ? (aggregate ? 'timeseries_and_aggregate' : 'timeseries') : 'aggregate',
         dry: true,
-        ...(rows ? { granularity: first.granularity } : { ignoreSeries: true }),
+        ...(rows ? { granularity } : { ignoreSeries: true }),
         parameters: {
             calculations: [...calculations.values()],
             datasets: options.datasets ?? [],
