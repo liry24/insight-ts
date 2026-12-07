@@ -15,8 +15,8 @@ export const hourMs = 3_600_000
 export const dayMs = 86_400_000
 export const weekMs = 604_800_000
 
-/** The earliest instant a timestamp can name: `0000-01-01T00:00:00.000Z`. */
-export const minimumTime = -62_167_219_200_000
+/** The earliest instant a timestamp can name: `0001-01-02T00:00:00.000Z`, always CE in every zone. */
+export const minimumTime = -62_135_510_400_000
 /** The latest instant a timestamp can name: `9999-12-31T23:59:59.999Z`. */
 export const maximumTime = 253_402_300_799_999
 
