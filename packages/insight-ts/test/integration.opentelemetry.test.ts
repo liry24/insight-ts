@@ -212,8 +212,36 @@ describe('otelPlugin', () => {
             name: 'insight.provider.execute',
             parent: spans[0],
         })
-        // The query settled first, so it closed the execution it left open.
-        expect(spans.map(({ ended }) => ended)).toEqual([1, 1])
+        // The execution finishes and closes its span once the Provider settles.
+        await vi.waitFor(() => expect(spans.map(({ ended }) => ended)).toEqual([1, 1]))
+    })
+
+    it('keeps a shared execution span open until afterAdapter when one caller aborts', async () => {
+        const { spans, tracer } = recordingTracer()
+        let release!: () => void
+        const blocked = new Promise<void>((resolve) => {
+            release = resolve
+        })
+        const insight = client(tracer, async () => {
+            await blocked
+            return { aggregate: { spent: 3 } }
+        })
+        const controller = new AbortController()
+        const first = insight.query(query, { signal: controller.signal })
+        const second = insight.query(query)
+        await vi.waitFor(() => expect(spans).toHaveLength(3))
+
+        controller.abort(new Error('first caller left'))
+        await expect(first).rejects.toThrow('first caller left')
+        const executionSpan = spans.find((span) => span.name === 'insight.provider.execute')!
+        expect(executionSpan.ended).toBe(0)
+
+        release()
+        await expect(second).resolves.toMatchObject({ aggregate: { spent: 3 } })
+        expect(executionSpan.ended).toBe(1)
+        expect(executionSpan.status).toBeUndefined()
+        expect(executionSpan.attributes['insight.request.count']).toBe(2)
+        expect(executionSpan.attributes['insight.scheduler.deduplicated.count']).toBe(1)
     })
 
     it('reads the active trace context only when a valid span is active', () => {

@@ -27,8 +27,6 @@ export interface OtelPluginOptions {
 interface TracedQuery {
     /** The query span's context: executions for this query are its children. */
     readonly context: Context
-    /** Executions still open, closed with the query if it settles first. */
-    readonly executions: Set<AdapterExecution>
     readonly span: Span
 }
 
@@ -58,12 +56,11 @@ export const otelPlugin = (options: OtelPluginOptions = {}): InsightPlugin<'open
             const span = executions.get(execution)
             if (!span) return undefined
             executions.delete(execution)
-            queries.get(execution.parentQuery ?? execution.query)?.executions.delete(execution)
             if (error !== undefined) fail(span, error)
             return span
         }
 
-        /** End a query span and any execution it left open. */
+        /** End a query span; shared execution spans finish in `afterAdapter`. */
         const endQuery = (
             query: NormalizedMetricQuery,
             error: unknown,
@@ -71,12 +68,6 @@ export const otelPlugin = (options: OtelPluginOptions = {}): InsightPlugin<'open
             const traced = queries.get(query)
             if (!traced) return undefined
             queries.delete(query)
-            for (const execution of traced.executions) {
-                endExecution(
-                    execution,
-                    error ?? new Error('The query settled before its Provider execution'),
-                )?.end()
-            }
             if (error !== undefined) fail(traced.span, error)
             return traced
         }
@@ -127,7 +118,6 @@ export const otelPlugin = (options: OtelPluginOptions = {}): InsightPlugin<'open
                         parent?.context ?? ROOT_CONTEXT,
                     )
                     executions.set(execution, span)
-                    parent?.executions.add(execution)
                 },
                 beforeQuery({ adapter, provider, query, scope, source }) {
                     const active = context.active()
@@ -145,7 +135,6 @@ export const otelPlugin = (options: OtelPluginOptions = {}): InsightPlugin<'open
                     )
                     queries.set(query, {
                         context: trace.setSpan(active, span),
-                        executions: new Set(),
                         span,
                     })
                 },
