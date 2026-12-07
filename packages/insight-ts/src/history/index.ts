@@ -572,10 +572,19 @@ class History {
         return { deleted }
     }
 
+    private async readItem(key: string): Promise<unknown> {
+        try {
+            return await this.storage.getItem(key)
+        } catch (cause) {
+            if (cause instanceof SyntaxError) throw historyCorrupt(key, { cause })
+            throw cause
+        }
+    }
+
     /** A target's stored partitions: a copy the caller may change. */
     private async manifest(key: string): Promise<Manifest> {
         const document = storedDocument(
-            await this.storage.getItem(key),
+            await this.readItem(key),
             key,
             (value): value is ManifestDocument =>
                 isTimestampRecord(value.partitions) &&
@@ -597,7 +606,7 @@ class History {
     /** Every target History has stored, by hash: a copy the caller may change. */
     private async root(): Promise<Record<string, TargetInfo>> {
         const document = storedDocument(
-            await this.storage.getItem(rootKey),
+            await this.readItem(rootKey),
             rootKey,
             (value): value is RootDocument =>
                 isRecord(value.targets) &&
