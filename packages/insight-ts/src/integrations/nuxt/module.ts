@@ -226,9 +226,16 @@ export function useInsightBrowser() {
     let baseURL = '/'
     try {
       // Outside a Nuxt context, such as in a DOM event listener, the runtime config is unavailable.
-      baseURL = useRuntimeConfig().app.baseURL
+      baseURL = useRuntimeConfig()?.app?.baseURL || '/'
     } catch {}
-    client = createBrowserInsight({ endpoint: baseURL.replace(/\\/$/, '') + ${JSON.stringify(relayRoute)} })
+    const inner = createBrowserInsight({ endpoint: baseURL.replace(/\\/$/, '') + ${JSON.stringify(relayRoute)} })
+    client = {
+      ...inner,
+      dispose() {
+        inner.dispose()
+        if (client) client = undefined
+      },
+    }
   }
   return client
 }
