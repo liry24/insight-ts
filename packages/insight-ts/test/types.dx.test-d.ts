@@ -247,6 +247,24 @@ describe('query errors', () => {
         void insight.scopes.web.query({ select: { sessions: true }, time: day })
     })
 
+    it('widens query result when options.throw is optional boolean', () => {
+        const options = undefined as { readonly throw?: boolean } | undefined
+        const pending = insight.scopes.web.query({ select: { visits: true }, time: day }, options)
+        type RunResult = Awaited<typeof pending>
+        expectTypeOf<RunResult>().toExtend<
+            | { readonly aggregate: { readonly visits: number | null } }
+            | { readonly ok: true }
+            | { readonly ok: false }
+        >()
+        expectTypeOf<{ readonly ok: false }>().not.toExtend<
+            Awaited<
+                ReturnType<
+                    typeof insight.scopes.web.query<{ select: { visits: true }; time: typeof day }>
+                >
+            >
+        >()
+    })
+
     it('rejects unknown Scopes', () => {
         // @ts-expect-error Scope names are inferred from configuration
         void insight.scopes.seo
