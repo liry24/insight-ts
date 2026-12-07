@@ -321,6 +321,7 @@ const searchAnalytics = async (options: {
     const times = new Map<string, { iso: string; ms: number }>()
     const from = Date.parse(query.time.from)
     const to = Date.parse(query.time.to)
+    const hourFrom = hourly ? floorZoned(from, 'hour', sourceTimezone) : from
     const startDate = formatZonedDate(from, sourceTimezone)
     const endDate = formatZonedDate(to - 1, sourceTimezone)
     // Hourly rows outside the range are dropped, so pages continue until enough rows remain.
@@ -381,7 +382,7 @@ const searchAnalytics = async (options: {
                         times.set(key, cached)
                     }
                     // Day rows cover the widened range; hour rows are cut to the requested one.
-                    if (hourly && (cached.ms < from || cached.ms >= to)) continue
+                    if (hourly && (cached.ms < hourFrom || cached.ms >= to)) continue
                     timeIso = cached.iso
                 }
                 aggregateRow ??= raw
@@ -580,7 +581,9 @@ const report = (
         warnings.push({
             code: 'INSIGHT_W6006',
             message:
-                'Search Console reports whole Pacific days; the range was expanded to the days it overlaps',
+                unit === 'hour'
+                    ? 'Search Console reports whole Pacific hours; the range was expanded to the hours it overlaps'
+                    : 'Search Console reports whole Pacific days; the range was expanded to the days it overlaps',
         })
     }
     if (grouped?.executionLimited) {
