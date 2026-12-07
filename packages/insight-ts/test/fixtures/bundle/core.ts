@@ -1,36 +1,15 @@
-import {
-    createInsight,
-    defineProvider,
-    type CapabilityAdapterDefinition,
-    type CapabilityContract,
-    type CapabilitySchema,
-} from 'insight-ts'
+import { createInsight, defineProvider } from 'insight-ts'
 
-const contract: CapabilityContract<'usage', { account: string }> = {
-    key: ({ account }) => account,
-    merge: (_query, [contribution]) => ({ data: contribution?.result.data ?? { spent: 0 } }),
-    name: 'usage',
-    normalize: (input) => ({ account: String(input) }),
-    plan: (query) => query,
-}
-
-const usage: CapabilityAdapterDefinition<
-    'usage',
-    CapabilitySchema<{ account: string }, { spent: number }>,
-    { account: string },
-    { spent: number }
-> = {
-    contract,
-    execute: ({ account }) => ({ data: { spent: account.length } }),
-}
+// A structural adapter keeps this consumer to the Core entry alone.
+const usage = {
+    dimensions: {},
+    execute: async () => ({ data: { aggregate: { spent: 4 } } }),
+    metricAdapter: true,
+    metrics: { spent: {} },
+} as const
 
 Object.assign(globalThis, {
     __insightBundleFixture: createInsight({
-        providers: [
-            defineProvider({
-                adapters: { usage },
-                id: 'fixture',
-            }),
-        ],
+        providers: [defineProvider({ adapters: { usage }, id: 'fixture' })],
     }),
 })

@@ -1,28 +1,63 @@
-import { InsightError, invalidConfiguration } from '../../core/errors.ts'
+/**
+ * The browser client for `relayEvents`. It imports nothing from the server SDK, so it adds no
+ * dependency to client bundles.
+ */
 
-/** Event names mapped to their properties. `EventInputs<typeof events>` derives it from a config. */
+/** Event names mapped to their properties. `EventInputs<typeof events>` from `insight-ts/events` derives it. */
 export type InsightEventMap = Record<string, Record<string, unknown>>
 
+/** An error of the browser client. `code` matches the server diagnostics catalog. */
+export interface BrowserInsightError extends Error {
+    readonly code: 'INSIGHT_C1002' | 'INSIGHT_E3001'
+    /** The code's documentation page. */
+    readonly docs: string
+}
+
+const browserError = (code: BrowserInsightError['code'], message: string): BrowserInsightError =>
+    Object.assign(new Error(message), {
+        code,
+        docs: `https://insight.liria.me/errors/${code.toLowerCase()}`,
+        name: code,
+    })
+
+const invalidConfiguration = (message: string): BrowserInsightError =>
+    browserError('INSIGHT_C1002', message)
+
+/** What `onError` receives beside the error: why events were dropped and how many. */
 export interface BrowserInsightErrorContext {
+    /** Events the failure discarded. */
     dropped: number
     reason: 'event-too-large' | 'queue-overflow' | 'send'
+    /** Delivery retries before the failure. */
     retries: number
 }
 
+/** The options of `createBrowserInsight`. */
 export interface BrowserInsightOptions {
+    /** The same-origin relay URL. Defaults to `/api/_insight/events`. */
     endpoint?: string
     fetch?: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+    /** How long events wait to be batched. Defaults to 50 ms. */
     flushIntervalMs?: number
+    /** The largest request body. Defaults to 64 KiB, the relay's limit. */
     maxBatchBytes?: number
+    /** The most events per request, up to 100. Defaults to 20. */
     maxBatchSize?: number
+    /** The most queued events; more are dropped. Defaults to 1000. */
     maxQueueSize?: number
+    /** Retries of a failed request, up to 5. Defaults to 2. */
     maxRetries?: number
+    /** Called for dropped events. Exceptions it throws are ignored. */
     onError?(error: unknown, context: BrowserInsightErrorContext): void
+    /** The first retry delay; later retries double it. Defaults to 100 ms. */
     retryDelayMs?: number
 }
 
+/** The browser client `createBrowserInsight` returns. */
 export interface BrowserInsight<Events extends object> {
+    /** Send every queued event now. It rejects with the first delivery failure. */
     flush(): Promise<void>
+    /** Queue an event for the relay. Failures go to `onError`; `track` never throws. */
     track<Name extends Extract<keyof Events, string>>(
         name: Name,
         ...properties: TrackArguments<Events[Name]>
@@ -46,6 +81,10 @@ const defaultMaxRetries = 2
 const defaultRetryDelayMs = 100
 const envelopeBytes = 13
 
+/**
+ * Batch browser events to the same-origin relay that `relayEvents` serves. Batches flush after
+ * `flushIntervalMs`, when full, and on `pagehide`.
+ */
 export const createBrowserInsight = <Events extends object = InsightEventMap>(
     options: BrowserInsightOptions = {},
 ): BrowserInsight<Events> => {
@@ -197,7 +236,7 @@ export const createBrowserInsight = <Events extends object = InsightEventMap>(
             const json = JSON.stringify({ name, properties: properties ?? {} })
             const bytes = encoder.encode(json).byteLength
             if (bytes + envelopeBytes > maxBatchBytes) {
-                report(new InsightError('INVALID_EVENT', 'Insight event exceeds maxBatchBytes'), {
+                report(browserError('INSIGHT_E3001', 'Insight event exceeds maxBatchBytes'), {
                     dropped: 1,
                     reason: 'event-too-large',
                     retries: 0,
@@ -205,7 +244,7 @@ export const createBrowserInsight = <Events extends object = InsightEventMap>(
                 return
             }
             if (activeCount() >= maxQueueSize) {
-                report(new InsightError('INVALID_EVENT', 'Insight event queue is full'), {
+                report(browserError('INSIGHT_E3001', 'Insight event queue is full'), {
                     dropped: 1,
                     reason: 'queue-overflow',
                     retries: 0,

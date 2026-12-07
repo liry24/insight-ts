@@ -4,12 +4,16 @@ import { createStorage, prefixStorage } from 'unstorage'
 import { describe, expect, it, vi } from 'vitest'
 
 import { createInsight, defineProvider } from '../src/core/index.ts'
-import { createHistory, type HistoryStorage } from '../src/history/index.ts'
+import {
+    historyPlugin,
+    type HistoryPluginOptions,
+    type HistoryStorage,
+} from '../src/history/index.ts'
 import {
     defineMetricAdapter,
     type MetricAdapterOutput,
     type MetricHistoryOptions,
-    type MetricPoint,
+    type MetricRow,
     type NormalizedMetricQuery,
 } from '../src/metrics/index.ts'
 
@@ -63,36 +67,33 @@ const source = (query: NormalizedMetricQuery): MetricAdapterOutput => {
             ]),
         )
     }
-    const groups = new Map<
-        string,
-        { point: Omit<MetricPoint, 'values'>; records: SourceRecord[] }
-    >()
+    const groups = new Map<string, { records: SourceRecord[]; row: Omit<MetricRow, 'metrics'> }>()
     for (const record of records) {
-        const time = query.grain === 'auto' ? undefined : bucket(record.time, query.grain)
+        const time = query.grain === undefined ? undefined : bucket(record.time, query.grain)
         const dimensions = query.dimensions.includes('country')
             ? { country: record.country }
             : undefined
         const key = `${time ?? ''}\0${dimensions?.country ?? ''}`
-        const group: { point: Omit<MetricPoint, 'values'>; records: SourceRecord[] } = groups.get(
+        const group: { records: SourceRecord[]; row: Omit<MetricRow, 'metrics'> } = groups.get(
             key,
         ) ?? {
-            point: { ...(dimensions ? { dimensions } : {}), ...(time ? { time } : {}) },
             records: [],
+            row: { ...(dimensions ? { dimensions } : {}), ...(time ? { time } : {}) },
         }
         group.records.push(record)
         groups.set(key, group)
     }
     return {
+        aggregate: values(records),
         meta: {
             temporal: {
                 bucketTimezone: 'UTC',
-                ...(query.grain === 'auto' ? {} : { grain: query.grain }),
+                ...(query.grain === undefined ? {} : { grain: query.grain }),
             },
         },
-        points: [...groups]
+        rows: [...groups]
             .toSorted(([left], [right]) => left.localeCompare(right))
-            .map(([, group]) => ({ ...group.point, values: values(group.records) })),
-        values: values(records),
+            .map(([, group]) => ({ ...group.row, metrics: values(group.records) })),
     }
 }
 
@@ -142,15 +143,35 @@ const createKv = () => {
     return { calls, raw, reset, storage }
 }
 
+/** A client with History over one `app.traffic` adapter. */
+const historyClient = (
+    execute: (query: NormalizedMetricQuery) => MetricAdapterOutput,
+    storage: HistoryStorage,
+    options: {
+        clock?: () => Date
+        history?: MetricHistoryOptions
+        plugin?: Omit<HistoryPluginOptions, 'storage'>
+    } = {},
+) =>
+    createInsight({
+        now: options.clock ?? (() => now),
+        plugins: [historyPlugin({ storage, ...options.plugin })],
+        providers: [
+            defineProvider({
+                adapters: { traffic: metricAdapter(execute, options.history) },
+                id: 'app',
+            }),
+        ],
+    })
+
 const setup = (options: { history?: MetricHistoryOptions; storage?: HistoryStorage } = {}) => {
     const execute = vi.fn(source)
     const kv = createKv()
-    const adapter = metricAdapter(execute, options.history)
-    const insight = createInsight({
-        history: createHistory({ storage: options.storage ?? kv.storage }),
-        now: () => now,
-        providers: [defineProvider({ adapters: { traffic: adapter }, id: 'app' })],
-    })
+    const insight = historyClient(
+        execute,
+        options.storage ?? kv.storage,
+        options.history ? { history: options.history } : {},
+    )
     const live = createInsight({
         now: () => now,
         providers: [
@@ -165,6 +186,16 @@ const august = (from: number, to: number) => ({
     to: `2026-08-${String(to).padStart(2, '0')}T00:00:00Z`,
 })
 
+/** Expect a History-served result to equal the live Provider's, apart from its metadata. */
+const same = async (
+    restoring: Promise<{ meta: { quality?: object } }>,
+    expecting: Promise<object>,
+) => {
+    const [restored, expected] = await Promise.all([restoring, expecting])
+    expect(restored.meta.quality).toEqual({ source: 'history' })
+    expect({ ...restored, meta: undefined }).toEqual({ ...expected, meta: undefined })
+}
+
 describe('History', () => {
     it('restores synced partitions with the same data as the live Provider and no Provider I/O', async () => {
         const { execute, insight, kv, live } = setup()
@@ -177,41 +208,38 @@ describe('History', () => {
         expect(execute.mock.calls[0]![0]).toMatchObject({
             dimensions: ['country'],
             grain: 'day',
+            include: { aggregate: false, rows: true },
             metrics: ['errors', 'requests'],
-            projection: 'rows',
             time: { from: '2026-08-01T00:00:00.000Z', to: '2026-08-10T00:00:00.000Z' },
         })
         execute.mockClear()
         kv.reset()
 
-        for (const query of [
-            { metrics: ['requests', 'errors', 'errorRate'] as const, time: august(2, 9) },
-            {
-                dimensions: ['country'] as const,
-                metrics: ['requests', 'errorRate'] as const,
-                time: { ...august(1, 10), grain: 'day' as const },
-            },
-            {
-                limit: 3,
-                metrics: ['requests'] as const,
-                projection: 'rows' as const,
-                time: { ...august(3, 10), grain: 'day' as const },
-            },
-            {
-                metrics: ['requests'] as const,
-                projection: 'rows' as const,
-                time: { ...august(1, 8), grain: 'week' as const },
-            },
-        ]) {
-            // Each shape is compared on its own so a failure names the query.
-            // oxlint-disable-next-line no-await-in-loop
-            const [restored, expected] = await Promise.all([
-                insight.metrics(query),
-                live.metrics(query),
-            ])
-            expect(restored.meta.quality).toEqual({ source: 'history' })
-            expect({ ...restored, meta: undefined }).toEqual({ ...expected, meta: undefined })
-        }
+        const total = {
+            select: { errorRate: true, errors: true, requests: true },
+            time: august(2, 9),
+        } as const
+        const byCountry = {
+            groupBy: { country: true },
+            select: { errorRate: true, requests: true },
+            time: { ...august(1, 10), grain: 'day' },
+        } as const
+        const limited = {
+            include: { rows: true },
+            limit: 3,
+            select: { requests: true },
+            time: { ...august(3, 10), grain: 'day' },
+        } as const
+        const weekly = {
+            include: { rows: true },
+            select: { requests: true },
+            time: { ...august(1, 8), grain: 'week' },
+        } as const
+
+        await same(insight.query(total), live.query(total))
+        await same(insight.query(byCountry), live.query(byCountry))
+        await same(insight.query(limited), live.query(limited))
+        await same(insight.query(weekly), live.query(weekly))
         expect(execute).not.toHaveBeenCalled()
         // One batched read per query, never a key listing.
         expect(kv.calls).toEqual({ getItems: 4 })
@@ -223,11 +251,11 @@ describe('History', () => {
         execute.mockClear()
 
         const query = {
-            dimensions: ['country'] as const,
-            metrics: ['requests', 'errors'] as const,
-            time: { ...august(5, 12), grain: 'day' as const },
-        }
-        const result = await insight.metrics(query)
+            groupBy: { country: true },
+            select: { errors: true, requests: true },
+            time: { ...august(5, 12), grain: 'day' },
+        } as const
+        const result = await insight.query(query)
 
         expect(execute).toHaveBeenCalledOnce()
         expect(execute.mock.calls[0]![0].time).toEqual({
@@ -236,7 +264,7 @@ describe('History', () => {
         })
         expect(result.meta.quality).toEqual({ source: 'mixed' })
         expect({ ...result, meta: undefined }).toEqual({
-            ...(await live.metrics(query)),
+            ...(await live.query(query)),
             meta: undefined,
         })
     })
@@ -247,26 +275,31 @@ describe('History', () => {
         execute.mockClear()
         kv.reset()
 
-        await insight.metrics({ metrics: ['p95'], time: august(1, 9) })
-        await insight.metrics({
-            metrics: ['requests'],
+        await insight.query({ select: { p95: true }, time: august(1, 9) })
+        await insight.query({
+            select: { requests: true },
             time: august(1, 9),
             where: { country: 'JP' },
         })
-        await insight.metrics({
-            metrics: ['requests'],
+        await insight.query({
+            select: { requests: true },
             time: { from: '2026-08-01T06:00:00Z', to: '2026-08-09T00:00:00Z' },
         })
-        await insight.metrics({ metrics: ['requests'], time: august(1, 9), timezone: 'Asia/Tokyo' })
+        await insight.query({
+            select: { requests: true },
+            time: august(1, 9),
+            timezone: 'Asia/Tokyo',
+        })
+        await insight.query({ select: { requests: true }, source: 'live', time: august(1, 9) })
 
-        expect(execute).toHaveBeenCalledTimes(4)
+        expect(execute).toHaveBeenCalledTimes(5)
         expect(kv.calls).toEqual({})
     })
 
     it('runs live and marks the source when History has nothing for the range', async () => {
         const { execute, insight } = setup()
 
-        const result = await insight.metrics({ metrics: ['requests'], time: august(1, 3) })
+        const result = await insight.query({ select: { requests: true }, time: august(1, 3) })
 
         expect(execute).toHaveBeenCalledOnce()
         expect(result.meta.quality).toEqual({ source: 'live' })
@@ -277,38 +310,29 @@ describe('History', () => {
         const { insight } = setup()
         await insight.history.sync({ range: august(1, 10) })
 
-        const us = await insight.metrics({
-            dimensions: ['country'],
-            metrics: ['errors', 'errorRate'],
-            projection: 'rows',
+        const us = await insight.query({
+            groupBy: { country: true },
+            include: { rows: true },
+            select: { errorRate: true, errors: true },
             time: { ...august(1, 2), grain: 'day' },
         })
         expect(us.rows).toEqual([
             {
                 dimensions: { country: 'JP' },
+                metrics: { errorRate: 1, errors: 1 },
                 time: '2026-08-01T00:00:00.000Z',
-                values: { errorRate: 1, errors: 1 },
             },
             {
                 dimensions: { country: 'US' },
+                metrics: { errorRate: null, errors: null },
                 time: '2026-08-01T00:00:00.000Z',
-                values: { errorRate: null, errors: null },
             },
         ])
 
-        const empty = createInsight({
-            history: createHistory({ storage: createKv().storage }),
-            now: () => now,
-            providers: [
-                defineProvider({
-                    adapters: { traffic: metricAdapter(() => ({ points: [] })) },
-                    id: 'app',
-                }),
-            ],
-        })
+        const empty = historyClient(() => ({ rows: [] }), createKv().storage)
         await empty.history.sync({ range: august(1, 10) })
-        const result = await empty.metrics({
-            metrics: ['requests', 'errorRate'],
+        const result = await empty.query({
+            select: { errorRate: true, requests: true },
             time: august(1, 9),
         })
         expect(result.aggregate).toEqual({ errorRate: null, requests: 0 })
@@ -323,17 +347,11 @@ describe('History', () => {
         }))
         const kv = createKv()
         let clock = now
-        const insight = createInsight({
-            history: createHistory({ storage: kv.storage }),
-            now: () => clock,
-            providers: [
-                defineProvider({ adapters: { traffic: metricAdapter(execute) }, id: 'app' }),
-            ],
-        })
+        const insight = historyClient(execute, kv.storage, { clock: () => clock })
 
         await insight.history.sync({ range: august(1, 10) })
         execute.mockClear()
-        const partial = await insight.metrics({ metrics: ['requests'], time: august(1, 10) })
+        const partial = await insight.query({ select: { requests: true }, time: august(1, 10) })
         expect(execute).toHaveBeenCalledOnce()
         expect(execute.mock.calls[0]![0].time.from).toBe('2026-08-08T00:00:00.000Z')
         expect(partial.meta.quality).toEqual({ source: 'mixed' })
@@ -351,25 +369,17 @@ describe('History', () => {
             skipped: 1,
         })
         execute.mockClear()
-        const complete = await insight.metrics({ metrics: ['requests'], time: august(1, 12) })
+        const complete = await insight.query({ select: { requests: true }, time: august(1, 12) })
         expect(execute).not.toHaveBeenCalled()
         expect(complete.meta.quality).toEqual({ source: 'history' })
     })
 
     it('partitions hourly History by local day in its time zone', async () => {
-        const execute = vi.fn((_query: NormalizedMetricQuery) => ({ points: [] }))
+        const execute = vi.fn((_query: NormalizedMetricQuery) => ({ rows: [] }))
         const kv = createKv()
-        const insight = createInsight({
-            history: createHistory({ storage: kv.storage }),
-            now: () => now,
-            providers: [
-                defineProvider({
-                    adapters: {
-                        traffic: metricAdapter(execute, { grain: 'hour', timezone: 'Asia/Tokyo' }),
-                    },
-                    id: 'app',
-                }),
-            ],
+        const insight = historyClient(execute, kv.storage, {
+            history: { grains: ['hour'], timezone: 'Asia/Tokyo' },
+            plugin: { grains: ['hour'] },
         })
 
         await insight.history.sync({
@@ -413,16 +423,7 @@ describe('History', () => {
     it('expires History left by an earlier adapter configuration', async () => {
         const kv = createKv()
         const client = (history: MetricHistoryOptions) =>
-            createInsight({
-                history: createHistory({ storage: kv.storage }),
-                now: () => now,
-                providers: [
-                    defineProvider({
-                        adapters: { traffic: metricAdapter(source, history) },
-                        id: 'app',
-                    }),
-                ],
-            })
+            historyClient(source, kv.storage, { history })
         await client({}).history.sync({ range: august(1, 10) })
         const current = client({ dimensions: ['country'] })
         await current.history.sync({ range: august(1, 10) })
@@ -441,32 +442,174 @@ describe('History', () => {
         await kv.raw.setItem(document!, { v: 5, from: 'yesterday' })
 
         await expect(
-            insight.metrics({ metrics: ['requests'], time: august(1, 9) }),
-        ).rejects.toMatchObject({ code: 'HISTORY_CORRUPT' })
+            insight.query({ select: { requests: true }, time: august(1, 9) }),
+        ).rejects.toMatchObject({ code: 'INSIGHT_H4001' })
         await expect(
             insight.history.sync({ range: august(1, 10), scopes: ['missing'] }),
-        ).rejects.toMatchObject({ code: 'SOURCE_NOT_FOUND' })
+        ).rejects.toMatchObject({ code: 'INSIGHT_C1003' })
         await expect(
-            insight.history.sync({ capabilities: ['logs'], range: august(1, 10) }),
-        ).rejects.toMatchObject({ code: 'CAPABILITY_UNAVAILABLE' })
+            insight.history.sync({ adapters: ['app.missing'], range: august(1, 10) }),
+        ).rejects.toMatchObject({ code: 'INSIGHT_Q2001' })
         await expect(
             insight.history.sync({ range: { from: '2026-08-01', to: '2026-08-02' } }),
-        ).rejects.toMatchObject({ code: 'INVALID_QUERY' })
-        // @ts-expect-error storage must provide getItem, setItem, and removeItem
-        expect(() => createHistory({ storage: {} })).toThrow(
-            expect.objectContaining({ code: 'CONFIGURATION_INVALID' }),
-        )
+        ).rejects.toMatchObject({ code: 'INSIGHT_Q2001' })
     })
 
-    it('rejects Metric History options that cannot be restored exactly', () => {
+    it('rejects History configuration the adapters cannot store exactly', () => {
+        const storage = createKv().storage
+        const invalid: { history?: MetricHistoryOptions; plugin?: object; storage?: unknown }[] = [
+            { storage: {} },
+            { plugin: { grains: ['hour'] } },
+            { plugin: { grains: [] } },
+            { plugin: { adapters: ['app.missing'] } },
+            { plugin: { scopes: ['missing'] } },
+        ]
+        for (const options of invalid) {
+            expect(() =>
+                historyClient(
+                    source,
+                    // The storage and plugin options are invalid for JavaScript callers.
+                    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+                    (options.storage ?? storage) as HistoryStorage,
+                    // oxlint-disable-next-line typescript/no-unsafe-type-assertion
+                    { plugin: options.plugin as never },
+                ),
+            ).toThrow(
+                expect.objectContaining({ code: expect.stringMatching(/^INSIGHT_C100[23]$/) }),
+            )
+        }
         expect(() => metricAdapter(source, { metrics: ['p95'] })).toThrow(
-            expect.objectContaining({ code: 'CONFIGURATION_INVALID' }),
+            expect.objectContaining({ code: 'INSIGHT_C1002' }),
         )
         expect(() => metricAdapter(source, { dimensions: ['city'] })).toThrow(
-            expect.objectContaining({ code: 'CONFIGURATION_INVALID' }),
+            expect.objectContaining({ code: 'INSIGHT_C1002' }),
         )
         expect(() => metricAdapter(source, { timezone: 'Mars/Olympus' })).toThrow(
-            expect.objectContaining({ code: 'CONFIGURATION_INVALID' }),
+            expect.objectContaining({ code: 'INSIGHT_C1002' }),
         )
+    })
+})
+
+describe('History answers', () => {
+    it('runs the whole range live when stored data has a gap in the middle', async () => {
+        const { execute, insight } = setup()
+        await insight.history.sync({
+            range: { from: '2026-06-01T00:00:00Z', to: '2026-06-30T00:00:00Z' },
+        })
+        await insight.history.sync({ range: august(1, 10) })
+        execute.mockClear()
+
+        const result = await insight.query({
+            select: { requests: true },
+            time: { from: '2026-06-01T00:00:00Z', to: '2026-08-05T00:00:00Z' },
+        })
+
+        expect(execute).toHaveBeenCalledOnce()
+        expect(execute.mock.calls[0]![0].time).toEqual({
+            from: '2026-06-01T00:00:00.000Z',
+            to: '2026-08-05T00:00:00.000Z',
+        })
+        expect(result.meta.quality).toEqual({ source: 'live' })
+    })
+
+    it('answers source: history only from stored data and never queries the Provider', async () => {
+        const { execute, insight } = setup()
+        await insight.history.sync({ range: august(1, 10) })
+        execute.mockClear()
+
+        const stored = await insight.query({
+            select: { requests: true },
+            source: 'history',
+            time: august(1, 10),
+        })
+        await expect(
+            insight.query({ select: { requests: true }, source: 'history', time: august(5, 12) }),
+        ).rejects.toMatchObject({ code: 'INSIGHT_H4002' })
+        await expect(
+            insight.query({
+                select: { requests: true },
+                source: 'history',
+                time: august(1, 10),
+                where: { country: 'JP' },
+            }),
+        ).rejects.toMatchObject({ code: 'INSIGHT_H4002' })
+        await expect(
+            insight.query({
+                select: { requests: true },
+                source: 'history',
+                time: { from: '2026-07-01T00:00:00Z', to: '2026-07-02T00:00:00Z' },
+            }),
+        ).rejects.toMatchObject({ code: 'INSIGHT_H4002' })
+
+        expect(stored.meta.quality).toEqual({ source: 'history' })
+        expect(stored.aggregate.requests).toBe(135)
+        expect(execute).not.toHaveBeenCalled()
+    })
+
+    it('stores several grains and answers each query from the coarsest that fits', async () => {
+        const execute = vi.fn(source)
+        const kv = createKv()
+        const insight = historyClient(execute, kv.storage, {
+            history: { dimensions: ['country'], grains: ['day', 'hour'] },
+            plugin: { grains: ['hour', 'day'] },
+        })
+
+        await expect(insight.history.sync({ range: august(1, 3) })).resolves.toEqual({
+            fetched: 3,
+            skipped: 0,
+        })
+        expect(
+            execute.mock.calls
+                .map(([query]) => query.grain ?? '')
+                .toSorted((left, right) => left.localeCompare(right)),
+        ).toEqual(['day', 'hour', 'hour'])
+        execute.mockClear()
+
+        const daily = await insight.query({
+            select: { requests: true },
+            time: { ...august(1, 3), grain: 'day' },
+        })
+        const hourly = await insight.query({
+            select: { requests: true },
+            time: { from: '2026-08-01T06:00:00Z', grain: 'hour', to: '2026-08-01T08:00:00Z' },
+        })
+
+        expect(daily.meta.quality).toEqual({ source: 'history' })
+        expect(hourly.meta.quality).toEqual({ source: 'history' })
+        expect(execute).not.toHaveBeenCalled()
+        expect(insight.describe().plugins).toEqual({
+            history: { adapters: ['app.traffic'], grains: ['day', 'hour'] },
+        })
+    })
+
+    it('limits History to the selected adapters', async () => {
+        const stored = vi.fn(source)
+        const direct = vi.fn(source)
+        const insight = createInsight({
+            now: () => now,
+            plugins: [historyPlugin({ adapters: ['app.stored'], storage: createKv().storage })],
+            providers: [
+                defineProvider({
+                    adapters: {
+                        direct: defineMetricAdapter({
+                            execute: direct,
+                            metrics: { visits: { aggregation: 'sum' } },
+                        }),
+                        stored: metricAdapter(stored),
+                    },
+                    id: 'app',
+                }),
+            ],
+        })
+
+        await insight.history.sync({ range: august(1, 10) })
+        const visits = await insight.query({ select: { visits: true }, time: august(1, 9) })
+
+        expect(stored).toHaveBeenCalledOnce()
+        expect(direct).toHaveBeenCalledOnce()
+        expect(visits.meta).not.toHaveProperty('quality')
+        await expect(
+            insight.query({ select: { visits: true }, source: 'history', time: august(1, 9) }),
+        ).rejects.toMatchObject({ code: 'INSIGHT_H4002' })
     })
 })

@@ -1,5 +1,7 @@
 /** Calendar arithmetic in an IANA time zone with `Intl`, for bucket and partition boundaries. */
 
+import type { Grain } from './schema.ts'
+
 export type CalendarUnit = 'day' | 'hour' | 'month'
 
 interface WallTime {
@@ -130,6 +132,48 @@ export const nextZoned = (start: number, unit: CalendarUnit, timeZone: string): 
         },
         timeZone,
     )
+}
+
+/** The start of the query bucket that contains `time`. Weeks start on Monday. */
+export const floorGrain = (time: number, grain: Grain, timeZone: string): number => {
+    if (grain === 'minute') return Math.floor(time / 60_000) * 60_000
+    if (grain === 'hour' || grain === 'day' || grain === 'month') {
+        return floorZoned(time, grain, timeZone)
+    }
+    const wall = wallTime(time, timeZone)
+    if (grain === 'year') {
+        return zonedTime(
+            { day: 1, hour: 0, minute: 0, month: 1, second: 0, year: wall.year },
+            timeZone,
+        )
+    }
+    const weekday = new Date(Date.UTC(wall.year, wall.month - 1, wall.day)).getUTCDay()
+    return zonedTime(
+        {
+            day: wall.day - ((weekday + 6) % 7),
+            hour: 0,
+            minute: 0,
+            month: wall.month,
+            second: 0,
+            year: wall.year,
+        },
+        timeZone,
+    )
+}
+
+/** The start of the bucket after the one that starts at `start`. */
+export const nextGrain = (start: number, grain: Grain, timeZone: string): number => {
+    if (grain === 'minute') return start + 60_000
+    if (grain === 'hour' || grain === 'day' || grain === 'month') {
+        return nextZoned(start, grain, timeZone)
+    }
+    return shiftDays(start, grain === 'week' ? 7 : 0, grain === 'year' ? 1 : 0, timeZone)
+}
+
+/** The same wall-clock time `days` days and `years` years later, in `timeZone`. */
+export const shiftDays = (time: number, days: number, years: number, timeZone: string): number => {
+    const wall = wallTime(time, timeZone)
+    return zonedTime({ ...wall, day: wall.day + days, year: wall.year + years }, timeZone)
 }
 
 export const isZonedBoundary = (time: number, unit: CalendarUnit, timeZone: string): boolean => {

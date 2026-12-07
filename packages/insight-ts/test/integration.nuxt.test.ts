@@ -33,7 +33,11 @@ describe('Nuxt module production builds', () => {
             const client = await readText(join(output, 'public'))
             expect(client).toContain(relay)
             expect(client).not.toContain('server-only-fixture')
-            expect(await readText(join(output, 'server'))).not.toContain('history:v5')
+            const server = await readText(join(output, 'server'))
+            expect(server).not.toContain('history:v5')
+            // The describe endpoint and the warning reporter exist only in development.
+            expect(server).not.toContain('/api/_insight/describe')
+            expect(server).not.toContain('nuxtDevWarnings')
         })
     }, 300_000)
 
@@ -65,16 +69,32 @@ describe('Nuxt module production builds', () => {
         })
     }, 300_000)
 
+    it('registers the describe endpoint only on the development server', async () => {
+        const directory = join(fixtures, 'nuxt-minimal')
+        try {
+            const nuxt = await loadNuxt({ cwd: directory, dev: true, ready: true })
+            try {
+                expect(nuxt.options.serverHandlers).toContainEqual(
+                    expect.objectContaining({ method: 'get', route: '/api/_insight/describe' }),
+                )
+            } finally {
+                await nuxt.close()
+            }
+        } finally {
+            await cleanup(directory)
+        }
+    }, 120_000)
+
     it.each([
         ['nuxt-config-missing', 'insight-ts/nuxt requires server/insight.config.ts'],
         ['nuxt-history-missing', 'Insight History requires an "insight" storage mount'],
     ])(
-        'fails %s setup with CONFIGURATION_MISSING',
+        'fails %s setup with INSIGHT_C1001',
         async (fixture, message) => {
             const directory = join(fixtures, fixture)
             try {
                 await expect(build(directory)).rejects.toMatchObject({
-                    code: 'CONFIGURATION_MISSING',
+                    code: 'INSIGHT_C1001',
                     message: expect.stringContaining(message),
                 })
             } finally {

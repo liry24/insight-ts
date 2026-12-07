@@ -8,7 +8,6 @@ const nitro = { storage: { insight: { driver: 'memory' } } } as NonNullable<Nuxt
 
 export default defineNuxtConfig({
     insight: {
-        browser: { scope: 'web' },
         history: { scopes: ['analytics'], sync: { cron: '0 3 * * *', days: 3 } },
     },
     modules: [insight],

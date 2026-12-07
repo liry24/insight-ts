@@ -1,4 +1,4 @@
-import type { QueryQuality, Warning } from './types.ts'
+import type { QueryQuality, Warning } from './schema.ts'
 
 /** Combine Quality conservatively: any flag wins, the lowest sample rate wins, warnings dedupe. */
 export const mergeQuality = (

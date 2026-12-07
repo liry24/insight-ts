@@ -1,8 +1,16 @@
-import type { CreateInsightOptions, ProviderDefinition } from './types.ts'
+import type { ProviderDefinition } from './schema.ts'
+import type { CreateInsightOptions, InsightPlugin } from './types.ts'
 
 /**
- * Define the options an integration such as the Nuxt module passes to `createInsight`. A function
- * runs on first use, inside the server runtime, so it can read runtime configuration and secrets.
+ * Define the options for `createInsight`. A function runs on first use, inside the server runtime,
+ * so it can read runtime configuration and secrets.
+ *
+ * @example
+ * ```ts
+ * export default defineInsightConfig(() => ({
+ *   scopes: { web: cloudflareWebAnalytics({ siteTag: useRuntimeConfig().siteTag }) },
+ * }))
+ * ```
  */
 export function defineInsightConfig<const TConfig extends CreateInsightOptions>(
     config: () => TConfig,
@@ -19,6 +27,15 @@ export type InsightConfigOptions<TConfig> = TConfig extends () => infer TOptions
     ? TOptions
     : TConfig
 
+/** Define a custom Provider. The object is returned unchanged, with its literal types kept. */
 export const defineProvider = <const TProvider extends ProviderDefinition>(
     provider: TProvider,
 ): TProvider => provider
+
+/**
+ * Define a plugin. The object is returned unchanged; its name and controller type reach
+ * `insight.<name>`.
+ */
+export const definePlugin = <const TName extends string, TController = undefined>(
+    plugin: InsightPlugin<TName, TController>,
+): InsightPlugin<TName, TController> => plugin

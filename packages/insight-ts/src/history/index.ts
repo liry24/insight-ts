@@ -1,19 +1,23 @@
-import { InsightError, invalidConfiguration, invalidQuery } from '../core/errors.ts'
+import {
+    historyCorrupt,
+    historyUnavailable,
+    invalidConfiguration,
+    invalidQuery,
+    unknownScope,
+    type InsightError,
+} from '../core/errors.ts'
 import { mergeQuality } from '../core/quality.ts'
-import { isRecord, textEncoder, toHex } from '../core/shared.ts'
-import { normalizeTimeRange, normalizeTimestamp, type TimeRange } from '../core/time.ts'
 import type {
-    AdapterExecutionContext,
     AdapterExecutionResult,
-    HistoryExtension,
+    HistoryGrain,
     HistoryMaterializer,
     HistoryPart,
-    HistoryRuntime,
-    HistoryRuntimeContext,
-    InstrumentationSpan,
+    NormalizedMetricQuery,
     QueryQuality,
-    RuntimeAdapter,
-} from '../core/types.ts'
+} from '../core/schema.ts'
+import { isRecord, textEncoder, toHex } from '../core/shared.ts'
+import { normalizeTimeRange, normalizeTimestamp, type TimeRange } from '../core/time.ts'
+import type { InsightPlugin, PluginAdapter, PluginContext, ResolveRequest } from '../core/types.ts'
 import { floorZoned, isTimeZone, nextZoned, type CalendarUnit } from '../core/zoned.ts'
 
 /**
@@ -27,43 +31,127 @@ export interface HistoryStorage {
     setItem(key: string, value: object): unknown
 }
 
-/** Limit History to some Scopes or capabilities. Omitted lists select everything. */
+/** Limit History to some Scopes or adapters. Omitted lists select everything. */
 export interface HistorySelection {
-    capabilities?: readonly string[]
+    /** Adapter ids, such as `cloudflare-web-analytics.webAnalytics`. */
+    adapters?: readonly string[]
     scopes?: readonly string[]
 }
 
-export interface HistoryOptions extends HistorySelection {
+/** The options of `historyPlugin`. */
+export interface HistoryPluginOptions extends HistorySelection {
+    /**
+     * Bucket sizes to store. Every selected adapter must be able to capture each of them; select
+     * adapters to store hours for only some. Defaults to `['day']`.
+     */
+    grains?: readonly HistoryGrain[]
     storage: HistoryStorage
 }
 
+/** `insight.history`. */
 export interface HistoryController {
     /** Delete stored partitions that end at or before `before`. */
     expire(options: { before: string } & HistorySelection): Promise<{ deleted: number }>
-    /** Capture every stable partition that overlaps `range` and is not stored yet. */
+    /**
+     * Capture every stable partition that overlaps `range` and is not stored yet. Data the
+     * Provider may still revise, after `meta.freshness.provisionalFrom`, is never stored.
+     */
     sync(
         options: { range: TimeRange } & HistorySelection,
     ): Promise<{ fetched: number; skipped: number }>
 }
 
-export const createHistory = (options: HistoryOptions): HistoryExtension<HistoryController> => {
-    const storage = requireStorage(options)
-    const selection = selectionOf(options, invalidConfiguration)
-    return { attach: (context) => attachHistory(storage, selection, context) }
-}
+/**
+ * Store additive Metrics in a key-value store and answer queries from it. A query is answered from
+ * History when stored partitions cover its range from the start; only the uncovered end of the
+ * range runs live. A query whose stored data has a gap in the middle runs live entirely. With
+ * `source: 'history'`, a query History cannot answer completely fails with `INSIGHT_H4002`.
+ *
+ * @example
+ * ```ts
+ * createInsight({ plugins: [historyPlugin({ storage, grains: ['day', 'hour'] })], scopes })
+ * ```
+ */
+export const historyPlugin = (
+    options: HistoryPluginOptions,
+): InsightPlugin<'history', HistoryController> => ({
+    name: 'history',
+    setup(context) {
+        const storage = requireStorage(options)
+        const grains = grainsOf(options.grains)
+        const configured = selectionOf(options, invalidConfiguration)
+        const adapters = select(
+            context.adapters.filter((adapter) => adapter.definition.history !== undefined),
+            context.adapters,
+            configured,
+            invalidConfiguration,
+        )
+        const targets = new Map<PluginAdapter, Target[]>()
+        for (const adapter of adapters) {
+            const capability = adapter.definition.history!
+            const list: Target[] = []
+            for (const grain of grains) {
+                if (!capability.grains.includes(grain)) {
+                    throw invalidConfiguration(
+                        `Adapter "${adapter.id}" cannot store "${grain}" History; it captures ${capability.grains.map((item) => `"${item}"`).join(', ')}`,
+                    )
+                }
+                const materializer = capability.materializer(grain)
+                validateMaterializer(adapter, materializer, grain)
+                list.push(new Target(adapter, materializer))
+            }
+            targets.set(adapter, list)
+        }
+        const history = new History(storage, context, configured, targets)
+        for (const [adapter, list] of targets) {
+            context.serve(adapter, (query, request) => history.resolve(list, query, request))
+        }
+        const controller: HistoryController = Object.freeze({
+            expire: (input: Parameters<HistoryController['expire']>[0]) => history.expire(input),
+            sync: (input: Parameters<HistoryController['sync']>[0]) => history.sync(input),
+        })
+        return {
+            controller,
+            describe: () => ({
+                adapters: [...targets.keys()].map((adapter) => adapter.id),
+                grains: [...grains],
+            }),
+        }
+    },
+})
 
 const prefix = 'history:v5'
 const rootKey = `${prefix}:targets`
 const maximumPartitions = 1000
-const maximumGaps = 3
+/**
+ * The capability name in target identities. Metrics are the only capability, and the name keeps
+ * target hashes, and so stored History, stable.
+ */
+const capability = 'metrics'
+/** Coarser grains answer with fewer stored rows, so they are tried first. */
+const grainPreference: readonly HistoryGrain[] = ['day', 'hour']
 
-type NativeResult = AdapterExecutionResult<unknown, object>
-type Materializer = HistoryMaterializer
+class Target {
+    hash: Promise<string> | undefined
+    constructor(
+        readonly adapter: PluginAdapter,
+        readonly materializer: HistoryMaterializer,
+    ) {}
 
-interface Target {
-    adapter: RuntimeAdapter
-    hash: string
-    materializer: Materializer
+    /** The storage namespace of this adapter and grain. */
+    key(): Promise<string> {
+        this.hash ??= (async () => {
+            const identity = JSON.stringify([
+                this.adapter.scope,
+                capability,
+                this.adapter.id,
+                this.materializer.signature,
+            ])
+            const digest = await crypto.subtle.digest('SHA-256', textEncoder.encode(identity))
+            return toHex(new Uint8Array(digest, 0, 16))
+        })()
+        return this.hash
+    }
 }
 
 interface TargetInfo {
@@ -95,53 +183,129 @@ interface LoadedPartition {
     toMs: number
 }
 
-const attachHistory = (
-    storage: HistoryStorage,
-    configured: HistorySelection,
-    context: HistoryRuntimeContext,
-): HistoryRuntime<HistoryController> => {
-    const candidates = context.adapters.filter((adapter) => {
-        const materializer = adapter.definition.materialize
-        if (materializer) validateMaterializer(adapter, materializer)
-        return materializer !== undefined
-    })
-    const adapters = select(candidates, configured, invalidConfiguration)
-    const resolvedTargets = new Map<RuntimeAdapter, Target>()
-    const pendingTargets = new Map<RuntimeAdapter, Promise<Target>>()
-    const target = (adapter: RuntimeAdapter): Promise<Target> => {
-        const ready = resolvedTargets.get(adapter)
-        if (ready) return Promise.resolve(ready)
-        let pending = pendingTargets.get(adapter)
-        if (!pending) {
-            pending = createTarget(adapter).then((created) => {
-                resolvedTargets.set(adapter, created)
-                return created
-            })
-            pendingTargets.set(adapter, pending)
+class History {
+    constructor(
+        private readonly storage: HistoryStorage,
+        private readonly context: PluginContext,
+        private readonly configured: HistorySelection,
+        private readonly targets: ReadonlyMap<PluginAdapter, readonly Target[]>,
+    ) {}
+
+    async resolve(
+        targets: readonly Target[],
+        query: NormalizedMetricQuery,
+        request: ResolveRequest,
+    ): Promise<AdapterExecutionResult> {
+        const target = targets.find((item) => item.materializer.range(query) !== undefined)
+        if (!target) {
+            if (request.source === 'history') {
+                throw historyUnavailable(
+                    `History of adapter "${targets[0]!.adapter.id}" cannot answer this query; it needs bucket-aligned time, captured Metrics and dimensions, no where, and no orderBy`,
+                )
+            }
+            return this.live(targets[0]!.adapter, query, request)
         }
-        return pending
+        return this.answer(target, query, request)
     }
 
-    const instrument = <T>(
-        name: string,
-        operation: (span: InstrumentationSpan) => Promise<T>,
-    ): Promise<T> =>
-        context.instrumentation
-            ? Promise.resolve(context.instrumentation.run(name, {}, operation))
-            : operation(noopSpan)
+    private async live(
+        adapter: PluginAdapter,
+        query: NormalizedMetricQuery,
+        request: ResolveRequest,
+    ): Promise<AdapterExecutionResult> {
+        const result = await this.context.execute(adapter, query, signalOf(request))
+        return { ...result, quality: { ...result.quality, source: 'live' } }
+    }
 
-    const read = async (
-        partitions: readonly Partition[],
-    ): Promise<Map<string, LoadedPartition>> => {
+    /** History answers a contiguous stored prefix of the range; the rest is one live tail. */
+    private async answer(
+        target: Target,
+        query: NormalizedMetricQuery,
+        request: ResolveRequest,
+    ): Promise<AdapterExecutionResult> {
+        const { adapter, materializer } = target
+        const range = query.time
+        const partitions = partitionsFor(await target.key(), materializer, range)
+        if (!partitions) {
+            if (request.source === 'history') {
+                throw historyUnavailable(
+                    `History reads at most ${maximumPartitions} partitions per query`,
+                )
+            }
+            return this.live(adapter, query, request)
+        }
+        const documents = await this.read(partitions)
+        const from = Date.parse(range.from)
+        const to = Date.parse(range.to)
+        const stored: HistoryPart[] = []
+        let cursor = from
+        let index = 0
+        for (; index < partitions.length; index += 1) {
+            const partition = partitions[index]!
+            const loaded = documents.get(partition.key)
+            if (!loaded || Math.max(from, partition.start) > cursor) break
+            const end = Math.min(to, loaded.toMs)
+            if (end > cursor) {
+                stored.push({
+                    payload: loaded.document.payload,
+                    ...(loaded.document.quality ? { quality: loaded.document.quality } : {}),
+                    range: {
+                        from: cursor === partition.start ? partition.fromIso : iso(cursor),
+                        to: end === loaded.toMs ? loaded.document.to : iso(end),
+                    },
+                })
+                cursor = end
+            }
+            if (loaded.toMs < partition.end) {
+                index += 1
+                break
+            }
+        }
+        // Stored data after the prefix means a gap in the middle of the range.
+        const gap = cursor < to && partitions.slice(index).some(({ key }) => documents.has(key))
+        if (cursor < to && request.source === 'history') {
+            throw historyUnavailable(
+                stored.length === 0
+                    ? `History has no data for adapter "${adapter.id}" from ${range.from}; sync the range first`
+                    : `History of adapter "${adapter.id}" covers ${range.from} to ${iso(cursor)}; sync the rest of the range first`,
+            )
+        }
+        if (stored.length === 0 || gap) return this.live(adapter, query, request)
+        const parts = [...stored]
+        if (cursor < to) {
+            const tail = { from: iso(cursor), to: range.to }
+            const result = await this.context.execute(
+                adapter,
+                materializer.capture(tail),
+                signalOf(request),
+            )
+            parts.push({
+                ...(result.meta ? { meta: result.meta } : {}),
+                payload: materializer.store(result),
+                ...(result.quality ? { quality: result.quality } : {}),
+                range: tail,
+            })
+        }
+        const restored = materializer.restore(query, parts)
+        return {
+            ...restored,
+            quality: {
+                ...mergeQuality([restored.quality, ...parts.map((part) => part.quality)]),
+                source: cursor < to ? 'mixed' : 'history',
+            },
+        }
+    }
+
+    private async read(partitions: readonly Partition[]): Promise<Map<string, LoadedPartition>> {
         const keys = partitions.map(({ key }) => key)
         let values: readonly unknown[]
-        if (storage.getItems) {
+        if (this.storage.getItems) {
             const items = new Map(
-                (await storage.getItems(keys)).map(({ key, value }) => [key, value]),
+                (await this.storage.getItems(keys)).map(({ key, value }) => [key, value]),
             )
             values = keys.map((key) => items.get(key))
         } else {
-            values = await Promise.all(keys.map(async (key) => storage.getItem(key)))
+            values = await Promise.all(keys.map(async (key) => this.storage.getItem(key)))
         }
         const documents = new Map<string, LoadedPartition>()
         for (const [index, partition] of partitions.entries()) {
@@ -151,74 +315,19 @@ const attachHistory = (
         return documents
     }
 
-    const answer = async (
-        { adapter, hash, materializer }: Target,
-        query: unknown,
-        range: TimeRange,
-        execution: AdapterExecutionContext,
-    ): Promise<NativeResult> => {
-        const live = async () => withSource(await execute(adapter, query, execution), 'live')
-        const partitions = partitionsFor(hash, materializer, range)
-        if (!partitions) return live()
-        const documents = await read(partitions)
-        const from = Date.parse(range.from)
-        const to = Date.parse(range.to)
-        const stored: HistoryPart[] = []
-        const gaps: [number, number][] = []
-        let cursor = from
-        for (const partition of partitions) {
-            const loaded = documents.get(partition.key)
-            if (!loaded) continue
-            const start = Math.max(from, partition.start)
-            const end = Math.min(to, loaded.toMs)
-            if (start >= end) continue
-            if (start > cursor) gaps.push([cursor, start])
-            cursor = end
-            stored.push({
-                payload: loaded.document.payload,
-                ...(loaded.document.quality ? { quality: loaded.document.quality } : {}),
-                range: {
-                    from: start === partition.start ? partition.fromIso : iso(start),
-                    to: end === loaded.toMs ? loaded.document.to : iso(end),
-                },
-            })
-        }
-        if (cursor < to) gaps.push([cursor, to])
-        if (stored.length === 0 || gaps.length > maximumGaps) return live()
-        const fresh = await Promise.all(
-            gaps.map(async ([start, end]): Promise<HistoryPart> => {
-                const gap = isoRange(start, end)
-                const result = await execute(adapter, materializer.capture(gap), execution)
-                return {
-                    ...(result.meta ? { meta: result.meta } : {}),
-                    payload: materializer.store(result),
-                    ...(result.quality ? { quality: result.quality } : {}),
-                    range: gap,
-                }
-            }),
-        )
-        const parts = fresh.length === 0 ? stored : [...stored, ...fresh]
-        const restored = materializer.restore(query, parts)
-        return {
-            ...restored,
-            quality: {
-                ...mergeQuality([restored.quality, ...parts.map((part) => part.quality)]),
-                source: gaps.length > 0 ? 'mixed' : 'history',
-            },
-        }
-    }
-
-    const syncTarget = async (
-        { adapter, hash, materializer }: Target,
+    private async syncTarget(
+        target: Target,
         range: TimeRange,
         now: number,
-    ): Promise<{ fetched: number; skipped: number }> => {
+    ): Promise<{ fetched: number; skipped: number }> {
+        const { adapter, materializer } = target
+        const hash = await target.key()
         const partitions = partitionsFor(hash, materializer, range)
         if (!partitions) {
             throw invalidQuery(`History sync range spans more than ${maximumPartitions} partitions`)
         }
         const stableLimit = floorZoned(now, materializer.grain, materializer.timezone)
-        const documents = await read(partitions)
+        const documents = await this.read(partitions)
         const observedAt = iso(now)
         let fetched = 0
         let skipped = 0
@@ -232,31 +341,28 @@ const attachHistory = (
                     skipped += 1
                     return
                 }
-                const [result] = await context.execute([
-                    {
-                        query: materializer.capture({ from: partition.fromIso, to: iso(end) }),
-                        source: adapter,
-                    },
-                ])
+                const result = await this.context.execute(
+                    adapter,
+                    materializer.capture({ from: partition.fromIso, to: iso(end) }),
+                )
                 fetched += 1
-                const stableEnd = Math.min(end, provisionalLimit(result!, materializer))
+                const stableEnd = Math.min(end, provisionalLimit(result, materializer))
                 if (stableEnd <= storedEnd) return
-                const toIso = iso(stableEnd)
                 const document: PartitionDocument = {
                     from: partition.fromIso,
                     observedAt,
-                    payload: materializer.store(result!),
-                    ...(result!.quality ? { quality: result!.quality } : {}),
-                    to: toIso,
+                    payload: materializer.store(result),
+                    ...(result.quality ? { quality: result.quality } : {}),
+                    to: iso(stableEnd),
                     v: 5,
                 }
-                await storage.setItem(partition.key, document)
+                await this.storage.setItem(partition.key, document)
                 documents.set(partition.key, { document, toMs: stableEnd })
             }),
         )
         // Record every stored partition, including ones an earlier interrupted sync wrote.
         const manifestKey = `${prefix}:${hash}:partitions`
-        const manifest = partitionManifest(await storage.getItem(manifestKey))
+        const manifest = partitionManifest(await this.storage.getItem(manifestKey))
         let changed = false
         for (const partition of partitions) {
             if (!documents.has(partition.key)) continue
@@ -266,139 +372,100 @@ const attachHistory = (
                 changed = true
             }
         }
-        if (changed) await storage.setItem(manifestKey, { partitions: manifest, v: 5 })
+        if (changed) await this.storage.setItem(manifestKey, { partitions: manifest, v: 5 })
         const failure = settled.find((result) => result.status === 'rejected')
         if (failure) throw failure.reason
         return { fetched, skipped }
     }
 
-    const sync: HistoryController['sync'] = async (options) => {
+    async sync(
+        options: { range: TimeRange } & HistorySelection,
+    ): Promise<{ fetched: number; skipped: number }> {
         const input = requireOptions(options, 'History sync')
         // `range` is checked as an object by normalizeTimeRange.
         // oxlint-disable-next-line typescript/no-unsafe-type-assertion
         const range = normalizeTimeRange(input.range as TimeRange)
-        const selected = select(adapters, callSelection(input), invalidQuery)
-        const now = context.now().getTime()
-        return instrument('insight.history.sync', async (span) => {
-            const resolved = await Promise.all(selected.map(target))
-            const results = await Promise.allSettled(
-                resolved.map((item) => syncTarget(item, range, now)),
-            )
-            const root = targetManifest(await storage.getItem(rootKey))
-            const missing = resolved.filter(({ hash }) => !Object.hasOwn(root, hash))
-            if (missing.length > 0) {
-                for (const { adapter, hash } of missing) {
-                    root[hash] = {
-                        adapter: adapter.id,
-                        capability: adapter.definition.contract.name,
-                        scope: adapter.scope,
-                    }
-                }
-                await storage.setItem(rootKey, { targets: root, v: 5 })
-            }
-            const total = { fetched: 0, skipped: 0 }
-            for (const result of results) {
-                if (result.status === 'rejected') throw result.reason
-                total.fetched += result.value.fetched
-                total.skipped += result.value.skipped
-            }
-            span.setAttribute('insight.history.fetched', total.fetched)
-            span.setAttribute('insight.history.skipped', total.skipped)
-            return total
-        })
+        const adapters = select(
+            [...this.targets.keys()],
+            [...this.targets.keys()],
+            selectionOf(input, invalidQuery),
+            invalidQuery,
+        )
+        const selected = adapters.flatMap((adapter) => this.targets.get(adapter) ?? [])
+        const now = this.context.now().getTime()
+        const results = await Promise.allSettled(
+            selected.map((target) => this.syncTarget(target, range, now)),
+        )
+        const root = targetManifest(await this.storage.getItem(rootKey))
+        const hashes = await Promise.all(selected.map((target) => target.key()))
+        let registered = false
+        for (const [index, target] of selected.entries()) {
+            const hash = hashes[index]!
+            if (Object.hasOwn(root, hash)) continue
+            root[hash] = { adapter: target.adapter.id, capability, scope: target.adapter.scope }
+            registered = true
+        }
+        if (registered) await this.storage.setItem(rootKey, { targets: root, v: 5 })
+        const total = { fetched: 0, skipped: 0 }
+        for (const result of results) {
+            if (result.status === 'rejected') throw result.reason
+            total.fetched += result.value.fetched
+            total.skipped += result.value.skipped
+        }
+        return total
     }
 
-    const expire: HistoryController['expire'] = async (options) => {
+    async expire(options: { before: string } & HistorySelection): Promise<{ deleted: number }> {
         const input = requireOptions(options, 'History expire')
         const before = Date.parse(normalizeTimestamp(input.before, 'History expire before'))
-        const selection = callSelection(input)
-        select(adapters, selection, invalidQuery)
-        return instrument('insight.history.expire', async (span) => {
-            const root = targetManifest(await storage.getItem(rootKey))
-            const removed = await Promise.all(
-                Object.entries(root)
-                    .filter(([, info]) => included(info, configured) && included(info, selection))
-                    .map(async ([hash]) => {
-                        const manifestKey = `${prefix}:${hash}:partitions`
-                        const manifest = partitionManifest(await storage.getItem(manifestKey))
-                        const expired = Object.keys(manifest).filter(
-                            (id) => Date.parse(manifest[id]!) <= before,
-                        )
-                        if (expired.length === 0) return { count: 0, empty: false, hash }
-                        await Promise.all(
-                            expired.map(async (id) =>
-                                storage.removeItem(`${prefix}:${hash}:${id}`),
-                            ),
-                        )
-                        for (const id of expired) delete manifest[id]
-                        const empty = Object.keys(manifest).length === 0
-                        await (empty
-                            ? storage.removeItem(manifestKey)
-                            : storage.setItem(manifestKey, { partitions: manifest, v: 5 }))
-                        return { count: expired.length, empty, hash }
-                    }),
-            )
-            const emptied = removed.filter(({ empty }) => empty)
-            if (emptied.length > 0) {
-                for (const { hash } of emptied) delete root[hash]
-                await (Object.keys(root).length === 0
-                    ? storage.removeItem(rootKey)
-                    : storage.setItem(rootKey, { targets: root, v: 5 }))
-            }
-            const deleted = removed.reduce((total, { count }) => total + count, 0)
-            span.setAttribute('insight.history.deleted', deleted)
-            return { deleted }
-        })
-    }
-
-    return {
-        controller: { expire, sync },
-        wrap(adapter) {
-            if (!adapters.includes(adapter)) return undefined
-            const materializer = adapter.definition.materialize!
-            return async (query, execution) => {
-                const range = materializer.range(query)
-                if (!range) return execute(adapter, query, execution)
-                const resolved = resolvedTargets.get(adapter) ?? (await target(adapter))
-                return answer(resolved, query, range, execution)
-            }
-        },
+        const selection = selectionOf(input, invalidQuery)
+        select([...this.targets.keys()], [...this.targets.keys()], selection, invalidQuery)
+        const root = targetManifest(await this.storage.getItem(rootKey))
+        const removed = await Promise.all(
+            Object.entries(root)
+                .filter(([, info]) => included(info, this.configured) && included(info, selection))
+                .map(async ([hash]) => {
+                    const manifestKey = `${prefix}:${hash}:partitions`
+                    const manifest = partitionManifest(await this.storage.getItem(manifestKey))
+                    const expired = Object.keys(manifest).filter(
+                        (id) => Date.parse(manifest[id]!) <= before,
+                    )
+                    if (expired.length === 0) return { count: 0, empty: false, hash }
+                    await Promise.all(
+                        expired.map(async (id) =>
+                            this.storage.removeItem(`${prefix}:${hash}:${id}`),
+                        ),
+                    )
+                    for (const id of expired) delete manifest[id]
+                    const empty = Object.keys(manifest).length === 0
+                    await (empty
+                        ? this.storage.removeItem(manifestKey)
+                        : this.storage.setItem(manifestKey, { partitions: manifest, v: 5 }))
+                    return { count: expired.length, empty, hash }
+                }),
+        )
+        const emptied = removed.filter(({ empty }) => empty)
+        if (emptied.length > 0) {
+            for (const { hash } of emptied) delete root[hash]
+            await (Object.keys(root).length === 0
+                ? this.storage.removeItem(rootKey)
+                : this.storage.setItem(rootKey, { targets: root, v: 5 }))
+        }
+        return { deleted: removed.reduce((total, { count }) => total + count, 0) }
     }
 }
 
-const noopSpan: InstrumentationSpan = { recordException() {}, setAttribute() {} }
+const signalOf = (request: ResolveRequest): { signal?: AbortSignal } =>
+    request.signal ? { signal: request.signal } : {}
 
 const included = (info: TargetInfo, names: HistorySelection): boolean =>
     (!names.scopes || names.scopes.includes(info.scope)) &&
-    (!names.capabilities || names.capabilities.includes(info.capability))
-
-const execute = async (
-    adapter: RuntimeAdapter,
-    query: unknown,
-    context: AdapterExecutionContext,
-): Promise<NativeResult> => adapter.definition.execute(query, context)
-
-const withSource = (result: NativeResult, source: 'live'): NativeResult => ({
-    ...result,
-    quality: { ...result.quality, source },
-})
-
-const createTarget = async (adapter: RuntimeAdapter): Promise<Target> => {
-    const materializer = adapter.definition.materialize!
-    const identity = JSON.stringify([
-        adapter.scope,
-        adapter.definition.contract.name,
-        adapter.id,
-        materializer.signature,
-    ])
-    const digest = await crypto.subtle.digest('SHA-256', textEncoder.encode(identity))
-    return { adapter, hash: toHex(new Uint8Array(digest, 0, 16)), materializer }
-}
+    (!names.adapters || names.adapters.includes(info.adapter))
 
 /** Hour History is partitioned by day and day History by month, in the capture time zone. */
 const partitionsFor = (
     hash: string,
-    materializer: Materializer,
+    materializer: HistoryMaterializer,
     range: TimeRange,
 ): Partition[] | undefined => {
     const unit: CalendarUnit = materializer.grain === 'hour' ? 'day' : 'month'
@@ -428,10 +495,10 @@ const partitionDocument = (value: unknown, partition: Partition): LoadedPartitio
         !Object.hasOwn(value, 'payload') ||
         (value.quality !== undefined && !isRecord(value.quality))
     ) {
-        throw corrupt(partition.key)
+        throw historyCorrupt(partition.key)
     }
     const toMs = Date.parse(value.to)
-    if (!(toMs > partition.start && toMs <= partition.end)) throw corrupt(partition.key)
+    if (!(toMs > partition.start && toMs <= partition.end)) throw historyCorrupt(partition.key)
     // The stored document shape is validated above.
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
     return { document: value as unknown as PartitionDocument, toMs }
@@ -440,7 +507,7 @@ const partitionDocument = (value: unknown, partition: Partition): LoadedPartitio
 const partitionManifest = (value: unknown): Record<string, string> => {
     if (value === null || value === undefined) return {}
     if (!isRecord(value) || value.v !== 5 || !isStringRecord(value.partitions)) {
-        throw corrupt('partition manifest')
+        throw historyCorrupt('partition manifest')
     }
     return { ...value.partitions }
 }
@@ -462,7 +529,7 @@ const targetManifest = (value: unknown): Record<string, TargetInfo> => {
                 typeof info.scope === 'string',
         )
     ) {
-        throw corrupt(rootKey)
+        throw historyCorrupt(rootKey)
     }
     // Each target entry is validated above.
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
@@ -470,7 +537,10 @@ const targetManifest = (value: unknown): Record<string, TargetInfo> => {
 }
 
 /** A Provider's `meta.freshness.provisionalFrom` ends the stable range at its bucket. */
-const provisionalLimit = (result: NativeResult, materializer: Materializer): number => {
+const provisionalLimit = (
+    result: AdapterExecutionResult,
+    materializer: HistoryMaterializer,
+): number => {
     const freshness = isRecord(result.meta) ? result.meta.freshness : undefined
     const provisionalFrom = isRecord(freshness) ? freshness.provisionalFrom : undefined
     if (provisionalFrom === undefined) return Number.POSITIVE_INFINITY
@@ -478,9 +548,14 @@ const provisionalLimit = (result: NativeResult, materializer: Materializer): num
     return floorZoned(time, materializer.grain, materializer.timezone)
 }
 
-const validateMaterializer = (adapter: RuntimeAdapter, materializer: Materializer): void => {
+const validateMaterializer = (
+    adapter: PluginAdapter,
+    materializer: HistoryMaterializer,
+    grain: HistoryGrain,
+): void => {
     if (
-        (materializer.grain !== 'day' && materializer.grain !== 'hour') ||
+        !isRecord(materializer) ||
+        materializer.grain !== grain ||
         typeof materializer.timezone !== 'string' ||
         !isTimeZone(materializer.timezone) ||
         typeof materializer.signature !== 'string' ||
@@ -493,40 +568,49 @@ const validateMaterializer = (adapter: RuntimeAdapter, materializer: Materialize
     }
 }
 
+const grainsOf = (value: unknown): readonly HistoryGrain[] => {
+    if (value === undefined) return ['day']
+    if (
+        !Array.isArray(value) ||
+        value.length === 0 ||
+        !value.every((grain) => grain === 'day' || grain === 'hour')
+    ) {
+        throw invalidConfiguration('historyPlugin grains must list "day", "hour", or both')
+    }
+    return grainPreference.filter((grain) => value.includes(grain))
+}
+
+/** The History adapters a selection names. Unknown names fail; empty lists are rejected. */
 const select = (
-    adapters: readonly RuntimeAdapter[],
+    candidates: readonly PluginAdapter[],
+    all: readonly PluginAdapter[],
     selection: HistorySelection,
     invalid: (message: string) => InsightError,
-): RuntimeAdapter[] => {
-    if (selection.scopes?.length === 0 || selection.capabilities?.length === 0) {
+): PluginAdapter[] => {
+    if (selection.scopes?.length === 0 || selection.adapters?.length === 0) {
         throw invalid('History selections cannot be empty')
     }
+    const scopes = [...new Set(all.map((adapter) => adapter.scope))]
     for (const scope of selection.scopes ?? []) {
-        if (!adapters.some((adapter) => adapter.scope === scope)) {
-            throw new InsightError('SOURCE_NOT_FOUND', `No History adapter is in Scope "${scope}"`)
+        if (!scopes.includes(scope)) throw unknownScope(scope, scopes)
+    }
+    for (const id of selection.adapters ?? []) {
+        if (!all.some((adapter) => adapter.id === id)) {
+            throw invalid(`Unknown History adapter "${id}"`)
+        }
+        if (!candidates.some((adapter) => adapter.id === id)) {
+            throw invalid(`Adapter "${id}" does not support History`)
         }
     }
-    for (const capability of selection.capabilities ?? []) {
-        if (!adapters.some((adapter) => adapter.definition.contract.name === capability)) {
-            throw new InsightError(
-                'CAPABILITY_UNAVAILABLE',
-                `Capability "${capability}" has no History adapter`,
-            )
-        }
-    }
-    return adapters.filter(
+    return candidates.filter(
         (adapter) =>
             (!selection.scopes || selection.scopes.includes(adapter.scope)) &&
-            (!selection.capabilities ||
-                selection.capabilities.includes(adapter.definition.contract.name)),
+            (!selection.adapters || selection.adapters.includes(adapter.id)),
     )
 }
 
-const callSelection = (input: Record<string, unknown>): HistorySelection =>
-    selectionOf(input, invalidQuery)
-
 const selectionOf = (
-    input: { capabilities?: unknown; scopes?: unknown },
+    input: { adapters?: unknown; scopes?: unknown },
     invalid: (message: string) => InsightError,
 ): HistorySelection => {
     const names = (value: unknown, name: string): readonly string[] | undefined => {
@@ -537,8 +621,8 @@ const selectionOf = (
         return [...new Set<string>(value)]
     }
     const scopes = names(input.scopes, 'scopes')
-    const capabilities = names(input.capabilities, 'capabilities')
-    return { ...(scopes ? { scopes } : {}), ...(capabilities ? { capabilities } : {}) }
+    const adapters = names(input.adapters, 'adapters')
+    return { ...(adapters ? { adapters } : {}), ...(scopes ? { scopes } : {}) }
 }
 
 const requireOptions = (value: unknown, name: string): Record<string, unknown> => {
@@ -546,7 +630,7 @@ const requireOptions = (value: unknown, name: string): Record<string, unknown> =
     return value
 }
 
-const requireStorage = (options: HistoryOptions): HistoryStorage => {
+const requireStorage = (options: HistoryPluginOptions): HistoryStorage => {
     const storage: unknown = isRecord(options) ? options.storage : undefined
     if (
         !isRecord(storage) ||
@@ -560,11 +644,7 @@ const requireStorage = (options: HistoryOptions): HistoryStorage => {
     return options.storage
 }
 
-const corrupt = (key: string) =>
-    new InsightError('HISTORY_CORRUPT', `History contains an invalid document: ${key}`)
-
 const iso = (time: number): string => new Date(time).toISOString()
-const isoRange = (from: number, to: number): TimeRange => ({ from: iso(from), to: iso(to) })
 
 /** `2026-11-01T07:00:00.000Z` becomes `20261101T070000Z`, a key segment every KV store accepts. */
 const compact = (isoTime: string): string =>

@@ -1,8 +1,11 @@
 <script setup lang="ts">
 const inferredTypes = [
     { label: 'aggregate', value: '{ pageViews: number | null; visits: number | null }' },
-    { label: 'rows', value: "readonly MetricPoint<'pageViews' | 'visits'>[]" },
-    { label: 'meta', value: 'MetricMeta & { quality?: QueryQuality; queriedAt: string }' },
+    { label: 'rows', value: '{ time: string; metrics: { pageViews; visits } }[]' },
+    {
+        label: 'meta',
+        value: '{ queriedAt: string; quality?: QueryQuality; temporal?; freshness? }',
+    },
 ]
 
 const principles = [
@@ -20,7 +23,7 @@ const principles = [
     {
         title: 'Optional by design',
         description:
-            'Core has zero runtime dependencies and excludes providers, History, Nuxt, and OpenTelemetry until imported.',
+            'Providers, events, History, Nuxt, and OpenTelemetry stay out of the bundle until imported. Every error has a code, a fix, and a docs page.',
         icon: 'mingcute:checkbox-line',
     },
 ]
@@ -44,8 +47,8 @@ const principles = [
                         in the typed query instead of hiding them behind a generic dashboard API.
                     </p>
                     <p class="text-muted mt-4 leading-7">
-                        Supported metrics, dimensions, and filter operators are derived from all
-                        configured adapters while provider routing stays internal.
+                        Metrics, dimensions, and filter operators are inferred from the configured
+                        adapters, and each query is routed to the adapter that serves it.
                     </p>
                 </div>
 
@@ -58,9 +61,9 @@ const principles = [
                     </div>
                     <pre
                         class="bg-default/70 m-0 overflow-x-auto p-5 font-mono text-sm leading-7 sm:p-7"
-                    ><code><span class="text-dimmed">const</span> traffic = <span class="text-dimmed">await</span> insight.metrics({
-    metrics: [<span class="text-highlighted">'pageViews'</span>, <span class="text-highlighted">'visits'</span>],
-    time: { ...range, grain: <span class="text-highlighted">'day'</span> },
+                    ><code><span class="text-dimmed">const</span> traffic = <span class="text-dimmed">await</span> insight.query({
+    select: { pageViews: <span class="text-highlighted">true</span>, visits: <span class="text-highlighted">true</span> },
+    time: { last: <span class="text-highlighted">'7d'</span>, grain: <span class="text-highlighted">'day'</span> },
 })</code></pre>
 
                     <dl class="divide-default border-default divide-y border-t">

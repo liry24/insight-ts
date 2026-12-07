@@ -58,9 +58,9 @@ async function measure(packageRoot: string): Promise<BundleReport> {
         const entries = [
             'core',
             'browser',
+            'diagnostics',
+            'events',
             'metrics',
-            'logs',
-            'traces',
             'history',
             'cloudflare',
             'google-search-console',
@@ -109,9 +109,8 @@ async function measure(packageRoot: string): Promise<BundleReport> {
                 modules,
                 ['core'],
                 [
+                    '/dist/events.js',
                     '/dist/metrics.js',
-                    '/dist/logs.js',
-                    '/dist/traces.js',
                     '/dist/history.js',
                     '/dist/cloudflare.js',
                     '/dist/google-search-console.js',
@@ -120,14 +119,20 @@ async function measure(packageRoot: string): Promise<BundleReport> {
             assertExcludes(
                 modules,
                 ['browser'],
-                ['/dist/index.js', '/dist/history.js', '/dist/metrics.js'],
+                [
+                    '/dist/index.js',
+                    '/dist/events.js',
+                    '/dist/history.js',
+                    '/dist/metrics.js',
+                    '/node_modules/nostics/',
+                ],
             )
             assertExcludes(
                 modules,
-                ['core', 'metrics', 'logs', 'traces', 'history'],
+                ['core', 'events', 'metrics', 'history'],
                 ['/dist/cloudflare.js', '/dist/google-search-console.js'],
             )
-            assertExcludes(modules, ['cloudflare'], ['/dist/logs.js', '/dist/traces.js'])
+            assertExcludes(modules, ['events'], ['/dist/history.js', '/dist/metrics.js'])
         }
 
         const nuxt = join(consumer, 'fixtures', 'nuxt')
@@ -139,7 +144,7 @@ async function measure(packageRoot: string): Promise<BundleReport> {
         const server = await readText([join(nuxt, '.output', 'server')])
         if (checkInvariants) {
             for (const marker of [
-                'insight.event.track',
+                'relayEvents requires insight.events',
                 'history:v5',
                 'server-only-bundle-fixture',
             ]) {
@@ -160,9 +165,9 @@ async function measure(packageRoot: string): Promise<BundleReport> {
         return {
             invariants: [
                 'Non-integration entries exclude Nuxt and OpenTelemetry',
-                'Core excludes Metrics, Logs, Traces, History, and Providers',
-                'Browser excludes server Core, History, and Metric contracts',
-                'Cloudflare Web Analytics excludes Logs and Traces',
+                'Core excludes the Metrics entry, events, History, and Providers',
+                'Browser excludes server Core, events, History, Metric contracts, and every dependency',
+                'Events excludes History, Metric contracts, and Providers',
                 'Nuxt client bundle excludes server Core, History, and server config',
                 'Nuxt server bundle excludes History unless History is configured',
             ],

@@ -1,21 +1,20 @@
-import * as v from 'valibot'
-
 import {
     createInsight,
     defineInsightConfig,
     defineProvider,
-    relayEvents,
     type InsightConfigOptions,
     type ProviderDefinition,
+    type QueryTimeInput,
 } from '../src/core/index.ts'
-import { createHistory, type HistoryStorage } from '../src/history/index.ts'
-import { createBrowserInsight } from '../src/integrations/browser/index.ts'
+import { insightDiagnostics, type InsightDiagnosticCode } from '../src/diagnostics/index.ts'
+import { eventsPlugin, type EventDestination } from '../src/events/index.ts'
+import { historyPlugin, type HistoryStorage } from '../src/history/index.ts'
 import nuxtInsightModule, { type NuxtInsightModuleOptions } from '../src/integrations/nuxt/index.ts'
-import { createOpenTelemetryInstrumentation } from '../src/integrations/opentelemetry/index.ts'
-import { defineLogAdapter } from '../src/logs/index.ts'
-import { defineMetricAdapter, type MetricQuery } from '../src/metrics/index.ts'
+import { otelPlugin } from '../src/integrations/opentelemetry/index.ts'
+import { defineMetricAdapter } from '../src/metrics/index.ts'
 import {
     cloudflareAnalyticsEngine,
+    cloudflareAnalyticsEngineEvents,
     cloudflareWebAnalytics,
     cloudflareWorkersObservability,
 } from '../src/providers/cloudflare/index.ts'
@@ -23,160 +22,111 @@ import {
     googleSearchConsole,
     type GoogleSearchConsoleOptions,
 } from '../src/providers/google-search-console/index.ts'
-import { defineTraceAdapter } from '../src/traces/index.ts'
 
-const time = { from: '2026-08-01T00:00:00Z', to: '2026-08-02T00:00:00Z' }
+const time = { from: '2026-08-01T00:00:00Z', to: '2026-08-02T00:00:00Z' } as const
 const provider = defineProvider({
     adapters: {
-        logs: defineLogAdapter({ execute: () => ({ logs: [] }) }),
-        traces: defineTraceAdapter({
-            execute: () => ({ traces: [] }),
-            filters: ['status', 'durationMs'],
-        }),
         usage: defineMetricAdapter({
             dimensions: { country: { operators: ['eq', 'in'], type: 'string' } },
-            execute: () => ({ values: { requests: 1 } }),
+            execute: () => ({ aggregate: { requests: 1 } }),
             metrics: { requests: { aggregation: 'sum' } },
         }),
     },
     id: 'app',
 })
-const insight = createInsight({
-    instrumentation: createOpenTelemetryInstrumentation({ name: 'test' }),
+const insight = createInsight({ plugins: [otelPlugin({ name: 'test' })], providers: [provider] })
+const scoped = createInsight({ scopes: { production: [provider], staging: provider } })
+declare const storage: HistoryStorage
+declare const destination: EventDestination
+const archived = createInsight({
+    plugins: [
+        historyPlugin({ grains: ['day', 'hour'], storage }),
+        eventsPlugin({ destinations: [destination], events: { deploy: true } }),
+    ],
     providers: [provider],
 })
-const scoped = createInsight({ scopes: { production: [provider], staging: [provider] } })
-declare const storage: HistoryStorage
-const archived = createInsight({ history: createHistory({ storage }), providers: [provider] })
 
 async function verifyPublicTypes() {
-    const result = await insight.metrics({
-        dimensions: ['country'],
-        metrics: ['requests'],
+    const result = await insight.query({
+        groupBy: { country: true },
+        select: { requests: true },
         time,
         where: { country: { in: ['JP'] } },
     })
-    const requests: number | null | undefined = result.aggregate.requests
+    const requests: number | null = result.aggregate.requests
+    const country: string = result.rows[0]!.dimensions.country
     void requests
+    void country
 
     // @ts-expect-error country does not support numeric gt operator
-    void insight.metrics({ metrics: ['requests'], time, where: { country: { gt: 10 } } })
-
-    const firstLogs = await insight.logs({ limit: 10, time })
-    if (firstLogs.meta.pagination) {
-        const nextLogs: typeof firstLogs = await insight.logs({
-            cursor: firstLogs.meta.pagination.next,
-            limit: 10,
-            time,
-        })
-        void nextLogs.logs[0]?.id
-    }
-
-    const firstTraces = await insight.traces({
-        limit: 10,
-        time,
-        where: { durationMs: { gte: 100 }, status: 'error' },
-    })
-    if (firstTraces.meta.pagination) {
-        const nextTraces: typeof firstTraces = await insight.traces({
-            cursor: firstTraces.meta.pagination.next,
-            limit: 10,
-            time,
-        })
-        void nextTraces.traces[0]?.traceId
-    }
-
-    // @ts-expect-error results are continued by sending the same query with its cursor
-    void insight.next
+    void insight.query({ select: { requests: true }, time, where: { country: { gt: 10 } } })
     // @ts-expect-error Metric queries are not paginated
-    await insight.metrics({ cursor: 'insight:v3:e30', metrics: ['requests'], time })
+    void insight.query({ cursor: 'insight:v3:e30', select: { requests: true }, time })
+    // @ts-expect-error capability methods were replaced by query
+    void insight.metrics
+    // @ts-expect-error logs are not part of Core
+    void insight.logs
 
-    const aggregate = await insight.metrics({
-        metrics: ['requests'],
-        projection: 'aggregate',
-        time,
-    })
-    const rows = await insight.metrics({
-        dimensions: ['country'],
-        metrics: ['requests'],
-        projection: 'rows',
-        time,
-    })
-    const both = await insight.metrics({
-        dimensions: ['country'],
-        metrics: ['requests'],
-        projection: 'both',
-        time,
-    })
-    void aggregate.aggregate.requests
-    void rows.rows[0]?.values.requests
-    void both.aggregate.requests
-    void both.rows
-    // @ts-expect-error aggregate-only results do not expose rows
-    void aggregate.rows
-    // @ts-expect-error rows-only results do not expose aggregate
-    void rows.aggregate
+    const computed: QueryTimeInput = { from: new Date(0).toISOString(), to: time.to }
+    void computed
 
-    const dynamicQuery: MetricQuery<{ requests: Record<never, never> }, { country: 'string' }> = {
-        metrics: ['requests'],
-        projection: Math.random() > 0.5 ? 'aggregate' : 'rows',
-        time,
-    }
-    const dynamic = await insight.metrics(dynamicQuery)
-    // @ts-expect-error a dynamic projection does not guarantee either field
-    void dynamic.aggregate
-    // @ts-expect-error a dynamic projection does not guarantee either field
-    void dynamic.rows
-
-    await scoped.scope('production').metrics({ metrics: ['requests'], time })
+    await scoped.scopes.production.query({ select: { requests: true }, time })
     // @ts-expect-error Scope names are inferred as literals
-    scoped.scope('preview')
+    void scoped.scopes.preview
+    // @ts-expect-error a client with scopes queries through a Scope
+    void scoped.query
     // @ts-expect-error unsupported Metric names are rejected
-    await insight.metrics({ metrics: ['errors'], time })
+    await insight.query({ select: { errors: true }, time })
     // @ts-expect-error unsupported dimensions are rejected
-    await insight.metrics({ dimensions: ['service'], metrics: ['requests'], time })
-    // @ts-expect-error Provider/Source accessors are not part of the canonical API
-    insight.source.app.usage({})
+    await insight.query({ groupBy: { service: true }, select: { requests: true }, time })
 
     const synced: { fetched: number; skipped: number } = await archived.history.sync({
+        adapters: ['app.usage'],
         range: time,
         scopes: ['default'],
     })
     const expired: { deleted: number } = await archived.history.expire({ before: time.from })
+    await archived.events.track('deploy')
+    // @ts-expect-error events are declared by the events plugin
+    await archived.events.track('signup')
     void synced
     void expired
     // @ts-expect-error History controls exist only when History is configured
     void insight.history
+    // @ts-expect-error events exist only when the events plugin is configured
+    void insight.events
+    // @ts-expect-error otelPlugin has no controller
+    void insight.opentelemetry
+    // @ts-expect-error capabilities were replaced by adapter selection
+    void archived.history.sync({ capabilities: ['metrics'], range: time })
+
+    const outcome = await insight.query({ select: { requests: true }, time }, { throw: false })
+    if (!outcome.ok) {
+        const code: InsightDiagnosticCode = outcome.error.code
+        void code
+    }
+    void insightDiagnostics.INSIGHT_Q2006()
+    const description = insight.describe()
+    const validation = insight.validateConfig()
+    void description.scopes
+    void validation.ok
 }
 
-const config = defineInsightConfig(() => ({
-    events: { signup: v.object({ plan: v.picklist(['free', 'pro']) }) },
-    providers: [provider],
-}))
-type ConfigEvents = InsightConfigOptions<typeof config>['events']
-const signup: v.InferOutput<ConfigEvents['signup']> = { plan: 'pro' }
-void signup
-
-const relayResponse: Promise<Response> = relayEvents(
-    new Request('https://app.example/api/_insight/events', { method: 'POST' }),
-    insight,
-)
-void relayResponse
+const config = defineInsightConfig(() => ({ providers: [provider] }))
+type ConfigProviders = InsightConfigOptions<typeof config>['providers']
+const configured: ConfigProviders = [provider]
+void configured
 
 const nuxtOptions: NuxtInsightModuleOptions = {
-    browser: { scope: 'default' },
-    history: { sync: { cron: '0 3 * * *', days: 7 } },
+    browser: false,
+    history: {
+        adapters: ['cloudflare-web-analytics.webAnalytics'],
+        grains: ['day'],
+        sync: { cron: '0 3 * * *', days: 7 },
+    },
 }
 void nuxtOptions
 void nuxtInsightModule
-
-const browser = createBrowserInsight<{ ping: Record<never, never>; signup: { plan: string } }>({
-    fetch: async () => new Response(null, { status: 204 }),
-})
-browser.track('ping')
-browser.track('signup', { plan: 'pro' })
-// @ts-expect-error events with required properties need them
-browser.track('signup')
 
 const webOnly = cloudflareWebAnalytics({
     accountId: 'account',
@@ -185,15 +135,18 @@ const webOnly = cloudflareWebAnalytics({
 })
 void webOnly.adapters.webAnalytics
 // @ts-expect-error Workers Observability is a separate provider
-void webOnly.adapters.workersLogs
+void webOnly.adapters.workersMetrics
 
-const writeOnlyEngine = cloudflareAnalyticsEngine({
+const engineEvents: EventDestination = cloudflareAnalyticsEngineEvents({
     binding: { writeDataPoint() {} },
 })
-// @ts-expect-error Analytics Engine read adapter exists only when a dataset is configured
-void writeOnlyEngine.adapters.analyticsEngine
+void engineEvents
+// @ts-expect-error the Analytics Engine reader takes a dataset, not a binding
+cloudflareAnalyticsEngine({ binding: { writeDataPoint() {} } })
 
 const workersProvider = cloudflareWorkersObservability()
+void workersProvider.adapters.workersMetrics
+// @ts-expect-error Workers logs are not part of Core
 void workersProvider.adapters.workersLogs
 
 const advanced: GoogleSearchConsoleOptions = {
@@ -211,6 +164,7 @@ const obsolete: GoogleSearchConsoleOptions = {
 }
 
 const providerBatch: ProviderDefinition = {
+    adapters: {},
     // @ts-expect-error Provider batching belongs inside an adapter or Provider-local transport
     execute: () => [],
     id: 'app',

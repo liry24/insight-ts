@@ -17,7 +17,7 @@ export default defineAppConfig({
     },
     seo: {
         description:
-            'Runtime-neutral TypeScript SDK for querying Metrics, Logs, and Traces, tracking validated events, and storing History.',
+            'Runtime-neutral TypeScript SDK for typed Metric queries across Providers, with explicit quality, diagnostics, validated events, and History.',
         title: 'Insight.ts',
         titleTemplate: '%s | Insight.ts',
     },
