@@ -281,7 +281,10 @@ export const createInsight = <const TOptions extends CreateInsightOptions>(
             finish(execution, { value })
         } finally {
             active -= 1
-            flush()
+            if (!flushQueued && pendingHead < pending.length) {
+                flushQueued = true
+                queueMicrotask(flush)
+            }
         }
     }
 

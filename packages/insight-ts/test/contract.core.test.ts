@@ -848,4 +848,24 @@ describe('audit regressions', () => {
         expect(insightDiagnostics.is(custom)).toBe(false)
         expect(custom).toMatchObject({ code: 'APP_W1', message: 'Custom' })
     })
+
+    it('drains queued queries without stack overflow when execute throws synchronously', async () => {
+        const execute = vi.fn<Execute>(() => {
+            throw new Error('sync boom')
+        })
+        const insight = grouped(execute)
+        const results = await Promise.allSettled(
+            Array.from({ length: 30 }, (_, index) =>
+                insight.query({
+                    select: { spent: true },
+                    time: {
+                        from: new Date(Date.UTC(2026, 7, 1, 0, index)).toISOString(),
+                        to: new Date(Date.UTC(2026, 7, 1, 0, index + 1)).toISOString(),
+                    },
+                }),
+            ),
+        )
+        expect(execute).toHaveBeenCalledTimes(30)
+        expect(results.every((r) => r.status === 'rejected')).toBe(true)
+    })
 })
