@@ -474,7 +474,13 @@ const resultOf = (
     const result: AdapterExecutionResult = { data: metricData(query, data, dimensions, provider) }
     const { meta, quality } = output
     if (meta !== undefined) {
-        if (!isRecord(meta)) throw malformed(provider, 'Adapter meta must be an object')
+        if (
+            !isRecord(meta) ||
+            (meta.freshness !== undefined && !isRecord(meta.freshness)) ||
+            (meta.temporal !== undefined && !isRecord(meta.temporal))
+        ) {
+            throw malformed(provider, 'Adapter meta is malformed')
+        }
         result.meta = meta
     }
     if (quality !== undefined) {

@@ -18,7 +18,7 @@ import type {
     NormalizedMetricQuery,
     QueryQuality,
 } from './schema.ts'
-import { reportUncaught } from './shared.ts'
+import { isRecord, reportUncaught } from './shared.ts'
 import type {
     AdapterExecution,
     ConfigValidation,
@@ -154,8 +154,8 @@ const cloneRow = (row: MetricRow): MetricRow => {
 
 const cloneMeta = (meta: MetricMeta): MetricMeta => {
     const copy: MetricMeta = { ...meta }
-    if (meta.freshness) copy.freshness = { ...meta.freshness }
-    if (meta.temporal) copy.temporal = { ...meta.temporal }
+    if (isRecord(meta.freshness)) copy.freshness = { ...meta.freshness }
+    if (isRecord(meta.temporal)) copy.temporal = { ...meta.temporal }
     return copy
 }
 
@@ -445,7 +445,10 @@ export const createInsight = <const TOptions extends CreateInsightOptions>(
                 current = await schedule(plan, signal)
             }
             const { data } = current
-            const meta: Mutable<QueryMeta> = { ...current.meta, queriedAt: now().toISOString() }
+            const meta: Mutable<QueryMeta> = {
+                ...(current.meta ? cloneMeta(current.meta) : {}),
+                queriedAt: now().toISOString(),
+            }
             const result: Mutable<QueryResultData> = { meta }
             if (include.aggregate && data.aggregate) result.aggregate = data.aggregate
             if (previous) result.comparison = comparisonOf(query.metrics, current, previous)
