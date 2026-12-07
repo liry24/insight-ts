@@ -17,6 +17,7 @@ import type {
 } from '../core/schema.ts'
 import { isObject, isRecord, textEncoder, toHex } from '../core/shared.ts'
 import {
+    isRepresentableTime,
     normalizeTimeRange,
     normalizeTimestamp,
     parseTimestamp,
@@ -707,6 +708,9 @@ const partitionsFor = (
         if (partitions.length === maximumPartitions) return undefined
         const end = nextZoned(start, unit, materializer.timezone)
         if (end <= start) throw invalidConfiguration('History cannot partition this time zone')
+        if (!isRepresentableTime(start) || !isRepresentableTime(end)) {
+            throw invalidQuery('History partition range exceeds representable timestamp bounds')
+        }
         const fromIso = iso(start)
         const id = compact(fromIso)
         partitions.push({ end, fromIso, id, key: `${prefix}:${hash}:${id}`, start })
