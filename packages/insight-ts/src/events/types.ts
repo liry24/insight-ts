@@ -83,7 +83,7 @@ export type TrackArguments<
 export interface EventsController<TEvents extends EventDefinitions = EventDefinitions> {
     /**
      * Validate an event and deliver it to every destination. It rejects with `INSIGHT_E3001` when
-     * the event is unknown or its properties are invalid, and with the first destination failure.
+     * the event is unknown or its properties are invalid, and with the destination failure (or an AggregateError when multiple destinations fail).
      */
     track<TName extends Extract<keyof TEvents, string>>(
         name: TName,
