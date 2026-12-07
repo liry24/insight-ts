@@ -266,7 +266,20 @@ export const nextGrain = (start: number, grain: Grain, timeZone: string): number
     if (grain === 'hour' || grain === 'day' || grain === 'month') {
         return nextZoned(start, grain, timeZone)
     }
-    return shiftDays(start, grain === 'week' ? 7 : 0, grain === 'year' ? 1 : 0, timeZone)
+    if (timeZone === 'UTC' && grain === 'week') return start + 7 * dayMs
+    const wall = wallTime(start, timeZone)
+    return zonedTime(
+        {
+            day: grain === 'week' ? wall.day + 7 : 1,
+            hour: 0,
+            minute: 0,
+            month: grain === 'year' ? 1 : wall.month,
+            second: 0,
+            year: grain === 'year' ? wall.year + 1 : wall.year,
+        },
+        timeZone,
+        start + (grain === 'week' ? 7 * dayMs : 365 * dayMs),
+    )
 }
 
 /** The same wall-clock time `days` days and `years` years later, in `timeZone`. */
