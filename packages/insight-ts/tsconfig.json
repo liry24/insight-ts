@@ -1,6 +1,18 @@
 {
     "extends": "../../tsconfig.json",
     "compilerOptions": {
+        "paths": {
+            "insight-ts": ["./src/core/index.ts"],
+            "insight-ts/browser": ["./src/integrations/browser/index.ts"],
+            "insight-ts/cloudflare": ["./src/providers/cloudflare/index.ts"],
+            "insight-ts/diagnostics": ["./src/diagnostics/index.ts"],
+            "insight-ts/events": ["./src/events/index.ts"],
+            "insight-ts/google-search-console": ["./src/providers/google-search-console/index.ts"],
+            "insight-ts/history": ["./src/history/index.ts"],
+            "insight-ts/metrics": ["./src/metrics/index.ts"],
+            "insight-ts/nuxt": ["./src/integrations/nuxt/index.ts"],
+            "insight-ts/opentelemetry": ["./src/integrations/opentelemetry/index.ts"]
+        },
         "rootDir": ".",
         "types": ["bun"]
     },

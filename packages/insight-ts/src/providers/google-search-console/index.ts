@@ -5,29 +5,44 @@ import {
     invalidQuery,
     missingConfiguration,
     unsupported,
+    type ProviderErrorOptions,
 } from '../../core/errors.ts'
 import { sortRows } from '../../core/rows.ts'
 import type {
     CanonicalWhere,
     DimensionValue,
     MetricAdapterOutput,
+    MetricMeta,
     MetricRow,
     MetricValues,
     NormalizedMetricQuery,
+    QueryQuality,
+    Warning,
 } from '../../core/schema.ts'
 import { isRecord } from '../../core/shared.ts'
-import { parseTimestamp } from '../../core/time.ts'
-import { formatZonedDate, isZonedBoundary, zonedTime } from '../../core/zoned.ts'
-import { fetchWithRetry } from '../shared/fetch-with-retry.ts'
-import { alpha2Country, alpha3Country } from './countries.ts'
+import { dayMs, isValidCalendarDate, parseTimestamp } from '../../core/time.ts'
+import { floorZoned, formatZonedDate, isZonedBoundary, zonedTime } from '../../core/zoned.ts'
+import {
+    checkToken,
+    malformed as providerMalformed,
+    postRequest,
+    upstreamMessage,
+    type Fetch,
+} from '../shared/http.ts'
+import { alpha2Country, alpha3Country, unknownCountry } from './countries.ts'
 
-const endpoint = 'https://www.googleapis.com/webmasters/v3/sites'
+const endpoint = 'https://searchconsole.googleapis.com/webmasters/v3/sites'
+const provider = 'google-search-console'
+const product = 'Google Search Console'
 const pageSize = 25_000
 const defaultMaxRows = 250_000
+/** Pages read at once after the first page comes back full. */
+const pageConcurrency = 2
+/** `final` data trails by about this long. */
+const finalDataLag = 3 * dayMs
 /** Search Console reports whole days in Pacific time. */
 const sourceTimezone = 'America/Los_Angeles'
 
-type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
 type DataState = 'all' | 'final' | 'hourly_all'
 
 /** The options of `googleSearchConsole`. */
@@ -37,7 +52,10 @@ export interface GoogleSearchConsoleOptions {
         maxRows?: number
     }
     auth: {
-        /** Return an OAuth access token with the `webmasters.readonly` scope. */
+        /**
+         * Return an OAuth access token with the `webmasters.readonly` scope. It is called for each
+         * request, once for concurrent ones, and again once when Search Console answers 401.
+         */
         getAccessToken(): Promise<string> | string
     }
     /** `final` (default) excludes fresh data; `all` includes it; `hourly_all` enables hourly rows. */
@@ -63,17 +81,30 @@ interface SearchAnalyticsRow {
 }
 
 interface SearchAnalyticsResult {
+    /** The first row, which is the total when the request has no dimensions. */
     aggregateRow?: SearchAnalyticsRow
     executionLimited: boolean
-    metadata?: Record<string, unknown>
+    /** The earliest incomplete instant any page reported. */
+    provisionalFrom?: number
     rows?: MetricRow[]
 }
 
-const filterOperators: Partial<Record<string, string>> = {
-    contains: 'contains',
-    eq: 'equals',
-    ne: 'notEquals',
-}
+const filterOperators: ReadonlyMap<string, string> = /*#__PURE__*/ new Map([
+    ['contains', 'contains'],
+    ['eq', 'equals'],
+    ['isNotNull', 'notEquals'],
+    ['isNull', 'equals'],
+    ['ne', 'notEquals'],
+])
+
+const numericFields = ['clicks', 'ctr', 'impressions', 'position'] as const
+
+const dim = <
+    const TOperators extends readonly ('contains' | 'eq' | 'isNotNull' | 'isNull' | 'ne')[],
+>(
+    description: string,
+    operators: TOperators,
+) => ({ description, operators, type: 'string' }) as const
 
 /**
  * Query Search Console search analytics. Days are Pacific days; other time zones and unaligned
@@ -82,7 +113,7 @@ const filterOperators: Partial<Record<string, string>> = {
 export const googleSearchConsole = (options: GoogleSearchConsoleOptions) =>
     ({
         adapters: { searchAnalytics: searchAnalyticsAdapter(options) },
-        id: 'google-search-console',
+        id: provider,
         validate: () =>
             typeof options.property === 'string' && options.property.length > 0
                 ? []
@@ -95,55 +126,62 @@ const searchAnalyticsAdapter = (options: GoogleSearchConsoleOptions) => {
     if (typeof auth?.getAccessToken !== 'function') {
         throw missingConfiguration('Google Search Console requires auth.getAccessToken')
     }
+    const getAccessToken = auth.getAccessToken.bind(auth)
     const fetcher = options.fetch ?? globalThis.fetch
     const dataState = options.dataState ?? 'final'
     const maxRows = options.advanced?.maxRows ?? defaultMaxRows
     if (!Number.isSafeInteger(maxRows) || maxRows <= 0) {
         throw invalidConfiguration('Google Search Console maxRows must be a positive safe integer')
     }
+    // Concurrent requests share one token request.
+    let pendingToken: Promise<string> | undefined
+    const accessToken = (): Promise<string> => {
+        pendingToken ??= (async () => {
+            try {
+                const token: unknown = await getAccessToken()
+                if (typeof token !== 'string' || token.length === 0) {
+                    throw missingConfiguration('Google Search Console returned no access token')
+                }
+                return checkToken(token, 'Google Search Console access')
+            } finally {
+                pendingToken = undefined
+            }
+        })()
+        return pendingToken
+    }
     return defineMetricAdapter({
         dimensions: {
             /** Searcher country as an ISO 3166-1 alpha-2 code, such as `JP`; `null` when it has none. */
             country: {
-                description:
-                    'Searcher country as an ISO 3166-1 alpha-2 code; null when it has none',
+                ...dim('Searcher country as an ISO 3166-1 alpha-2 code; null when it has none', [
+                    'eq',
+                    'ne',
+                    'isNull',
+                    'isNotNull',
+                ]),
                 nullable: true,
-                operators: ['eq', 'ne'],
-                type: 'string',
             },
             /** Searcher device: `DESKTOP`, `MOBILE`, or `TABLET`. */
-            device: {
-                description: 'Searcher device: DESKTOP, MOBILE, or TABLET',
-                operators: ['eq', 'ne'],
-                type: 'string',
-            },
+            device: dim('Searcher device: DESKTOP, MOBILE, or TABLET', ['eq', 'ne']),
             /** The canonical URL shown in results. */
-            page: {
-                description: 'The canonical URL shown in results',
-                operators: ['eq', 'ne', 'contains'],
-                type: 'string',
-            },
+            page: dim('The canonical URL shown in results', ['eq', 'ne', 'contains']),
             /** The search query. Anonymized queries are omitted by Search Console. */
-            query: {
-                description: 'The search query; Search Console omits anonymized queries',
-                operators: ['eq', 'ne', 'contains'],
-                type: 'string',
-            },
+            query: dim('The search query; Search Console omits anonymized queries', [
+                'eq',
+                'ne',
+                'contains',
+            ]),
             /** The search result feature, such as `AMP_BLUE_LINK`. */
-            searchAppearance: {
-                description: 'The search result feature',
-                operators: ['eq', 'ne'],
-                type: 'string',
-            },
+            searchAppearance: dim('The search result feature', ['eq', 'ne']),
         },
-        async execute(query, { signal }) {
+        async execute(query, context) {
+            const property: unknown = options.property
+            if (typeof property !== 'string' || property.length === 0) {
+                throw missingConfiguration('Google Search Console requires property')
+            }
             const dimensions = rowDimensions(query)
             validate(query, dataState)
             const filters = compileFilters(query.where)
-            const accessToken = await options.auth.getAccessToken()
-            if (typeof accessToken !== 'string' || accessToken.length === 0) {
-                throw missingConfiguration('Google Search Console returned no access token')
-            }
             const run = (
                 requestDimensions: readonly string[],
                 requestedRows: number,
@@ -157,33 +195,40 @@ const searchAnalyticsAdapter = (options: GoogleSearchConsoleOptions) => {
                     fetcher,
                     filters,
                     maxRows,
-                    property: options.property,
+                    property,
                     query,
                     requestedRows,
-                    ...(signal ? { signal } : {}),
+                    signal: context.signal,
                 })
-            const [aggregate, grouped] = await Promise.all([
-                query.include.aggregate ? run([], 1, false) : undefined,
-                query.include.rows
-                    ? run(
-                          dimensions,
-                          nativeOrder(query)
-                              ? (query.limit ?? Number.POSITIVE_INFINITY)
-                              : Number.POSITIVE_INFINITY,
-                          true,
-                      )
-                    : undefined,
-            ])
-            return report(query, aggregate, grouped)
+            let aggregate: SearchAnalyticsResult | undefined
+            let grouped: SearchAnalyticsResult | undefined
+            if (query.include.aggregate && query.include.rows && dimensions.length === 0) {
+                // Without dimensions, the one row is also the aggregate.
+                aggregate = grouped = await run([], 1, true)
+            } else {
+                ;[aggregate, grouped] = await Promise.all([
+                    query.include.aggregate ? run([], 1, false) : undefined,
+                    query.include.rows
+                        ? run(
+                              dimensions,
+                              nativeOrder(query)
+                                  ? (query.limit ?? Number.POSITIVE_INFINITY)
+                                  : Number.POSITIVE_INFINITY,
+                              true,
+                          )
+                        : undefined,
+                ])
+            }
+            return report(query, aggregate, grouped, dataState, context.now().getTime())
         },
         history: options.history ?? {
             grains: dataState === 'hourly_all' ? ['day', 'hour'] : ['day'],
             timezone: sourceTimezone,
         },
         metrics: {
-            /** Average top position of the site in results. Not additive. */
+            /** Average top position of the site in results. It cannot be re-aggregated. */
             averagePosition: {
-                aggregation: 'mean',
+                aggregation: 'non-additive',
                 description: 'Average top position of the site in results',
                 unit: '{position}',
             },
@@ -241,8 +286,13 @@ const validate = (query: NormalizedMetricQuery, dataState: DataState): void => {
     }
 }
 
+interface PageResult {
+    metadata: unknown
+    rows: unknown[]
+}
+
 const searchAnalytics = async (options: {
-    accessToken: string
+    accessToken: () => Promise<string>
     collectRows: boolean
     dataState: DataState
     dimensions: readonly string[]
@@ -252,14 +302,14 @@ const searchAnalytics = async (options: {
     property: string
     query: NormalizedMetricQuery
     requestedRows: number
-    signal?: AbortSignal
+    signal: AbortSignal | undefined
 }): Promise<SearchAnalyticsResult> => {
-    const { collectRows, dimensions, query } = options
+    const { dimensions, query } = options
     const dimensionCount = dimensions.length
     const timeIndex = dimensions.findIndex(
         (dimension) => dimension === 'date' || dimension === 'hour',
     )
-    const isHourlyTime = timeIndex !== -1 && dimensions[timeIndex] === 'hour'
+    const hourly = timeIndex !== -1 && dimensions[timeIndex] === 'hour'
     const dimSpecs: { index: number; isCountry: boolean; name: string }[] = []
     for (let index = 0; index < dimensionCount; index += 1) {
         if (index !== timeIndex) {
@@ -267,117 +317,162 @@ const searchAnalytics = async (options: {
             dimSpecs.push({ index, isCountry: name === 'country', name })
         }
     }
-    const dimSpecCount = dimSpecs.length
     const metrics = query.metrics
-    const metricCount = metrics.length
     const times = new Map<string, { iso: string; ms: number }>()
     const from = Date.parse(query.time.from)
     const to = Date.parse(query.time.to)
+    const hourFrom = hourly ? floorZoned(from, 'hour', sourceTimezone) : from
     const startDate = formatZonedDate(from, sourceTimezone)
     const endDate = formatZonedDate(to - 1, sourceTimezone)
-    const rowCount = Math.min(options.requestedRows, options.maxRows)
+    // Hourly rows outside the range are dropped, so pages continue until enough rows remain.
+    const target = hourly ? options.maxRows : Math.min(options.requestedRows, options.maxRows)
     const url = `${endpoint}/${encodeURIComponent(options.property)}/searchAnalytics/query`
-    const headers = {
-        accept: 'application/json',
-        authorization: `Bearer ${options.accessToken}`,
-        'content-type': 'application/json',
-    }
-    const rows: MetricRow[] | undefined = collectRows ? [] : undefined
+    const rows: MetricRow[] | undefined = options.collectRows ? [] : undefined
     let aggregateRow: SearchAnalyticsRow | undefined
-    let metadata: Record<string, unknown> | undefined
+    let provisionalFrom: number | undefined
     let fetchedRows = 0
 
-    while (fetchedRows < rowCount) {
-        const rowLimit = Math.min(pageSize, rowCount - fetchedRows)
-        // Each page offset depends on the previous page, so pages are read in order.
-        // oxlint-disable-next-line no-await-in-loop
-        const response = await fetchWithRetry(
-            options.fetcher,
-            url,
-            {
-                body: JSON.stringify({
-                    dataState: options.dataState,
-                    dimensions,
-                    endDate,
-                    rowLimit,
-                    startDate,
-                    startRow: fetchedRows,
-                    ...options.filters,
-                }),
-                headers,
-                method: 'POST',
-                ...(options.signal ? { signal: options.signal } : {}),
-            },
-            { provider: 'google-search-console' },
-        )
-        // oxlint-disable-next-line no-await-in-loop
-        const payload = await readJson(response)
-        if (!response.ok) throw apiError(payload, response.status)
-        const page = isRecord(payload) ? (payload.rows ?? []) : undefined
-        if (!Array.isArray(page)) throw malformed('Google Search Console returned malformed rows')
-        fetchedRows += page.length
-        for (let rowIndex = 0; rowIndex < page.length; rowIndex += 1) {
-            const raw: unknown = page[rowIndex]
-            if (!isRow(raw, dimensionCount)) {
-                throw malformed('Google Search Console returned malformed rows')
-            }
-            const keys = raw.keys ?? []
-            let timeIso: string | undefined
-            if (timeIndex !== -1) {
-                const key = keys[timeIndex]!
-                let cached = times.get(key)
-                if (!cached) {
-                    const ms = isHourlyTime ? parseTimestamp(key) : pacificDayStart(key)
-                    if (ms === undefined) {
-                        throw malformed('Google Search Console returned an invalid time')
-                    }
-                    cached = { iso: new Date(ms).toISOString(), ms }
-                    times.set(key, cached)
-                }
-                if (cached.ms < from || cached.ms >= to) continue
-                timeIso = cached.iso
-            }
-            if (!rows) {
-                aggregateRow ??= raw
-                continue
-            }
-            const values: Record<string, number> = {}
-            for (let m = 0; m < metricCount; m += 1) {
-                const metric = metrics[m]!
-                values[metric] =
-                    metric === 'averagePosition'
-                        ? raw.position
-                        : metric === 'clicks'
-                          ? raw.clicks
-                          : metric === 'impressions'
-                            ? raw.impressions
-                            : raw.ctr
-            }
-            let rowDimensionValues: Record<string, DimensionValue> | undefined
-            if (dimSpecCount > 0) {
-                rowDimensionValues = {}
-                for (let d = 0; d < dimSpecCount; d += 1) {
-                    const spec = dimSpecs[d]!
-                    const value = keys[spec.index]!
-                    rowDimensionValues[spec.name] = spec.isCountry ? alpha2Country(value) : value
-                }
-            }
-            rows.push({
-                ...(rowDimensionValues ? { dimensions: rowDimensionValues } : {}),
-                metrics: values,
-                ...(timeIso !== undefined ? { time: timeIso } : {}),
-            })
+    // Later pages are cancelled once a short page or enough rows end the read.
+    const controller = new AbortController()
+    const signal = options.signal
+        ? AbortSignal.any([options.signal, controller.signal])
+        : controller.signal
+    const limitOf = (page: number) => Math.min(pageSize, target - page * pageSize)
+    const fetchPage = async (page: number): Promise<PageResult> => {
+        const body = {
+            dataState: options.dataState,
+            dimensions,
+            endDate,
+            rowLimit: limitOf(page),
+            startDate,
+            startRow: page * pageSize,
+            ...options.filters,
         }
-        if (isRecord(payload) && isRecord(payload.metadata)) metadata = payload.metadata
-        if (page.length < rowLimit) break
+        const payload = await send(options.fetcher, url, body, options.accessToken, signal)
+        const pageRows = isRecord(payload) ? (payload.rows ?? []) : undefined
+        if (!Array.isArray(pageRows))
+            throw malformed('Google Search Console returned malformed rows')
+        return { metadata: isRecord(payload) ? payload.metadata : undefined, rows: pageRows }
     }
-    return {
-        ...(aggregateRow ? { aggregateRow } : {}),
-        executionLimited:
-            fetchedRows === options.maxRows && options.requestedRows > options.maxRows,
-        ...(metadata ? { metadata } : {}),
-        ...(rows ? { rows } : {}),
+
+    const inFlight: Promise<PageResult>[] = [fetchPage(0)]
+    let nextPage = 1
+    try {
+        for (let page = 0; inFlight.length > 0; page += 1) {
+            // Pages are processed in order; each one waits for the one before it.
+            // oxlint-disable-next-line no-await-in-loop
+            const { metadata, rows: pageRows } = await inFlight.shift()!
+            fetchedRows += pageRows.length
+            provisionalFrom = earliest(provisionalFrom, incompleteFrom(metadata))
+            for (const raw of pageRows) {
+                if (!isRow(raw, dimensionCount)) {
+                    throw malformed('Google Search Console returned malformed rows')
+                }
+                const keys = raw.keys ?? []
+                let timeIso: string | undefined
+                if (timeIndex !== -1) {
+                    const key = keys[timeIndex]!
+                    let cached = times.get(key)
+                    if (!cached) {
+                        const ms = hourly ? parseTimestamp(key) : pacificDayStart(key)
+                        if (ms === undefined) {
+                            throw malformed('Google Search Console returned an invalid time')
+                        }
+                        cached = { iso: new Date(ms).toISOString(), ms }
+                        times.set(key, cached)
+                    }
+                    // Day rows cover the widened range; hour rows are cut to the requested one.
+                    if (hourly && (cached.ms < hourFrom || cached.ms >= to)) continue
+                    timeIso = cached.iso
+                }
+                aggregateRow ??= raw
+                if (!rows) continue
+                const row: MetricRow = { metrics: metricValues(metrics, raw) }
+                if (dimSpecs.length > 0) {
+                    const values: Record<string, DimensionValue> = {}
+                    for (const spec of dimSpecs) {
+                        const value = keys[spec.index]!
+                        values[spec.name] = spec.isCountry ? alpha2Country(value) : value
+                    }
+                    row.dimensions = values
+                }
+                if (timeIso !== undefined) row.time = timeIso
+                rows.push(row)
+            }
+            const done =
+                pageRows.length < limitOf(page) ||
+                fetchedRows >= target ||
+                (rows !== undefined && rows.length >= options.requestedRows)
+            if (done) break
+            // After a full first page, keep a few pages in flight.
+            while (inFlight.length < pageConcurrency && nextPage * pageSize < target) {
+                const prefetched = fetchPage(nextPage)
+                prefetched.catch(() => undefined)
+                inFlight.push(prefetched)
+                nextPage += 1
+            }
+        }
+    } finally {
+        if (inFlight.length > 0) controller.abort()
     }
+    const collected = rows ? rows.length : fetchedRows
+    const result: SearchAnalyticsResult = {
+        executionLimited: fetchedRows >= options.maxRows && collected < options.requestedRows,
+    }
+    if (aggregateRow) result.aggregateRow = aggregateRow
+    if (provisionalFrom !== undefined) result.provisionalFrom = provisionalFrom
+    if (rows)
+        result.rows =
+            rows.length > options.requestedRows ? rows.slice(0, options.requestedRows) : rows
+    return result
+}
+
+/** POST one page, asking for a fresh token once when Search Console rejects the current one. */
+const send = async (
+    fetcher: Fetch,
+    url: string,
+    body: object,
+    accessToken: () => Promise<string>,
+    signal: AbortSignal,
+): Promise<unknown> => {
+    for (let attempt = 0; ; attempt += 1) {
+        signal.throwIfAborted()
+        // oxlint-disable-next-line no-await-in-loop
+        const token = await accessToken()
+        // oxlint-disable-next-line no-await-in-loop
+        const { payload, response } = await postRequest(fetcher, url, {
+            body,
+            product,
+            provider,
+            signal,
+            token,
+        })
+        if (response.ok) return payload
+        if (response.status !== 401 || attempt > 0) throw apiError(payload, response.status)
+    }
+}
+
+const metricValues = (
+    metrics: readonly string[],
+    row: SearchAnalyticsRow | undefined,
+): MetricValues => {
+    const clicks = row?.clicks ?? 0
+    const impressions = row?.impressions ?? 0
+    const values: Record<string, number | null> = {}
+    for (const metric of metrics) {
+        values[metric] =
+            metric === 'clicks'
+                ? clicks
+                : metric === 'impressions'
+                  ? impressions
+                  : // Without impressions, neither a rate nor a position exists.
+                    impressions === 0
+                    ? null
+                    : metric === 'ctr'
+                      ? clicks / impressions
+                      : row!.position
+    }
+    return values
 }
 
 const compileFilters = (
@@ -388,7 +483,14 @@ const compileFilters = (
         dimensionFilterGroups: [
             {
                 filters: andLeaves(filter).map((leaf) => {
-                    const operator = filterOperators[leaf.operator]
+                    const operator = filterOperators.get(leaf.operator)
+                    // Searches without a country are `zzz`.
+                    if (
+                        leaf.field === 'country' &&
+                        (leaf.operator === 'isNull' || leaf.operator === 'isNotNull')
+                    ) {
+                        return { dimension: 'country', expression: unknownCountry, operator }
+                    }
                     if (operator === undefined || typeof leaf.value !== 'string') {
                         throw unsupported(
                             'Google Search Console filters support string eq, ne, and contains',
@@ -435,145 +537,107 @@ const report = (
     query: NormalizedMetricQuery,
     aggregate: SearchAnalyticsResult | undefined,
     grouped: SearchAnalyticsResult | undefined,
+    dataState: DataState,
+    now: number,
 ): MetricAdapterOutput => {
-    const unit = query.include.rows && query.grain === 'hour' ? 'hour' : 'day'
+    const from = Date.parse(query.time.from)
+    const to = Date.parse(query.time.to)
+    // The aggregate always covers whole days, even beside hourly rows.
+    const unit =
+        !query.include.aggregate && query.include.rows && query.grain === 'hour' ? 'hour' : 'day'
     const exact =
-        isZonedBoundary(Date.parse(query.time.from), unit, sourceTimezone) &&
-        isZonedBoundary(Date.parse(query.time.to), unit, sourceTimezone)
-    const provisionalFrom = provisionalStart([aggregate?.metadata, grouped?.metadata])
-    const warnings = [
-        ...(grouped
-            ? [
-                  {
-                      code: 'INSIGHT_W6004',
-                      message: 'Search Analytics returns top rows and does not guarantee every row',
-                  },
-              ]
-            : []),
-        ...(provisionalFrom === undefined
-            ? []
-            : [
-                  {
-                      code: 'INSIGHT_W6003',
-                      message: `Search Console data is incomplete from ${provisionalFrom}`,
-                  },
-              ]),
-        ...(query.timezone === sourceTimezone
-            ? []
-            : [
-                  {
-                      code: 'INSIGHT_W6005',
-                      message: `Search Console days use ${sourceTimezone} regardless of the requested timezone`,
-                  },
-              ]),
-        ...(exact
-            ? []
-            : [
-                  {
-                      code: 'INSIGHT_W6006',
-                      message:
-                          'Search Console reports whole Pacific days; the range was expanded to the days it overlaps',
-                  },
-              ]),
-        ...(grouped?.executionLimited
-            ? [
-                  {
-                      code: 'INSIGHT_W6002',
-                      message: 'Search Console reached the row limit; results may be incomplete',
-                  },
-              ]
-            : []),
-    ]
-    return {
-        meta: {
-            ...(provisionalFrom === undefined ? {} : { freshness: { provisionalFrom } }),
-            temporal: {
-                bucketTimezone: sourceTimezone,
-                ...(query.include.rows && query.grain !== undefined ? { grain: query.grain } : {}),
-                sourceTimezone,
-            },
-        },
-        quality: {
-            ...(exact ? {} : { approximate: true }),
-            ...(grouped || provisionalFrom ? { partial: true } : {}),
-            ...(warnings.length > 0 ? { warnings } : {}),
-        },
-        ...(aggregate ? { aggregate: aggregateValues(query.metrics, aggregate.aggregateRow) } : {}),
-        ...(grouped?.rows
-            ? {
-                  rows: nativeOrder(query)
-                      ? grouped.rows
-                      : sortRows(grouped.rows, query.orderBy ?? []),
-              }
-            : {}),
+        isZonedBoundary(from, unit, sourceTimezone) && isZonedBoundary(to, unit, sourceTimezone)
+    let provisional = earliest(aggregate?.provisionalFrom, grouped?.provisionalFrom)
+    // `final` data for the last days is not published yet, so those days read as empty.
+    const lagging = dataState === 'final' && to > now - finalDataLag
+    if (lagging)
+        provisional = earliest(provisional, floorZoned(now - finalDataLag, 'day', sourceTimezone))
+    // Data that ends before the first incomplete instant is complete.
+    if (provisional !== undefined && provisional >= to) provisional = undefined
+    const provisionalFrom =
+        provisional === undefined ? undefined : new Date(provisional).toISOString()
+
+    const warnings: Warning[] = []
+    if (grouped) {
+        warnings.push({
+            code: 'INSIGHT_W6004',
+            message: 'Search Analytics returns top rows and does not guarantee every row',
+        })
     }
+    if (provisionalFrom !== undefined) {
+        warnings.push({
+            code: 'INSIGHT_W6003',
+            message: lagging
+                ? `Search Console final data lags about three days; data from ${provisionalFrom} may be missing`
+                : `Search Console data is incomplete from ${provisionalFrom}`,
+        })
+    }
+    if (query.timezone !== sourceTimezone) {
+        warnings.push({
+            code: 'INSIGHT_W6005',
+            message: `Search Console days use ${sourceTimezone} regardless of the requested timezone`,
+        })
+    }
+    if (!exact) {
+        warnings.push({
+            code: 'INSIGHT_W6006',
+            message:
+                unit === 'hour'
+                    ? 'Search Console reports whole Pacific hours; the range was expanded to the hours it overlaps'
+                    : 'Search Console reports whole Pacific days; the range was expanded to the days it overlaps',
+        })
+    }
+    if (grouped?.executionLimited) {
+        warnings.push({
+            code: 'INSIGHT_W6002',
+            message: 'Search Console reached the row limit; results may be incomplete',
+        })
+    }
+    const temporal: NonNullable<MetricMeta['temporal']> = {
+        bucketTimezone: sourceTimezone,
+        sourceTimezone,
+    }
+    if (query.include.rows && query.grain !== undefined) temporal.grain = query.grain
+    const meta: MetricMeta = { temporal }
+    if (provisionalFrom !== undefined) meta.freshness = { provisionalFrom }
+    const quality: QueryQuality = {}
+    if (!exact) quality.approximate = true
+    if (grouped || provisionalFrom !== undefined) quality.partial = true
+    if (warnings.length > 0) quality.warnings = warnings
+    const output: MetricAdapterOutput = { meta, quality }
+    if (aggregate) output.aggregate = metricValues(query.metrics, aggregate.aggregateRow)
+    if (grouped?.rows) {
+        output.rows = nativeOrder(query)
+            ? grouped.rows
+            : sortRows(grouped.rows, query.orderBy ?? [])
+    }
+    return output
 }
 
-const aggregateValues = (
-    metrics: readonly string[],
-    row: SearchAnalyticsRow | undefined,
-): MetricValues => {
-    const clicks = row?.clicks ?? 0
-    const impressions = row?.impressions ?? 0
-    const values: Record<string, number | null> = {}
-    for (let index = 0; index < metrics.length; index += 1) {
-        const metric = metrics[index]!
-        values[metric] =
-            metric === 'clicks'
-                ? clicks
-                : metric === 'impressions'
-                  ? impressions
-                  : metric === 'ctr'
-                    ? impressions === 0
-                        ? null
-                        : clicks / impressions
-                    : (row?.position ?? null)
+const earliest = (left: number | undefined, right: number | undefined): number | undefined =>
+    left === undefined ? right : right === undefined ? left : Math.min(left, right)
+
+/** The earliest `first_incomplete_date` or `first_incomplete_hour` of a page's metadata. */
+const incompleteFrom = (metadata: unknown): number | undefined => {
+    if (!isRecord(metadata)) return undefined
+    let result: number | undefined
+    const { first_incomplete_date: date, first_incomplete_hour: hour } = metadata
+    if (date !== undefined) {
+        const time = pacificDayStart(date)
+        if (time === undefined)
+            throw malformed('Google Search Console returned an invalid first_incomplete_date')
+        result = time
     }
-    return values
+    if (hour !== undefined) {
+        const time = parseTimestamp(hour)
+        if (time === undefined)
+            throw malformed('Google Search Console returned an invalid first_incomplete_hour')
+        result = earliest(result, time)
+    }
+    return result
 }
 
-/** The earliest `first_incomplete_date` or `first_incomplete_hour` Search Console reports. */
-const provisionalStart = (
-    values: readonly (Record<string, unknown> | undefined)[],
-): string | undefined => {
-    let earliest: number | undefined
-    const minBoundary = (value: unknown, boundary: number | undefined, field: string): void => {
-        if (value === undefined) return
-        if (boundary === undefined) {
-            throw malformed(`Google Search Console returned an invalid ${field}`)
-        }
-        earliest = earliest === undefined ? boundary : Math.min(earliest, boundary)
-    }
-    for (const metadata of values) {
-        if (!metadata) continue
-        minBoundary(
-            metadata.first_incomplete_date,
-            pacificDayStart(metadata.first_incomplete_date),
-            'first_incomplete_date',
-        )
-        minBoundary(
-            metadata.first_incomplete_hour,
-            parseTimestamp(metadata.first_incomplete_hour),
-            'first_incomplete_hour',
-        )
-    }
-    return earliest === undefined ? undefined : new Date(earliest).toISOString()
-}
-
-const malformed = (message: string): ProviderError =>
-    new ProviderError('google-search-console', message, { status: 502 })
-
-const readJson = async (response: Response): Promise<unknown> => {
-    try {
-        return await response.json()
-    } catch {
-        throw new ProviderError(
-            'google-search-console',
-            'Google Search Console returned invalid JSON',
-            { status: response.status },
-        )
-    }
-}
+const malformed = (message: string): ProviderError => providerMalformed(provider, message)
 
 const apiError = (payload: unknown, status: number): ProviderError => {
     const error = isRecord(payload) && isRecord(payload.error) ? payload.error : undefined
@@ -581,50 +645,43 @@ const apiError = (payload: unknown, status: number): ProviderError => {
         Array.isArray(error?.errors) && isRecord(error.errors[0]) ? error.errors[0] : undefined
     const message =
         typeof error?.message === 'string'
-            ? error.message
+            ? upstreamMessage(error.message)
             : `Google Search Console request failed (${status})`
-    const providerCode =
-        typeof nested?.reason === 'string'
-            ? nested.reason
-            : typeof error?.code === 'string' || typeof error?.code === 'number'
-              ? error.code
-              : undefined
-    return new ProviderError('google-search-console', message, {
-        ...(providerCode === undefined ? {} : { providerCode }),
-        status,
-    })
+    const options: ProviderErrorOptions = { status }
+    if (typeof nested?.reason === 'string') options.providerCode = nested.reason
+    else if (typeof error?.code === 'string' || typeof error?.code === 'number') {
+        options.providerCode = error.code
+    }
+    return new ProviderError(provider, message, options)
 }
 
 const isRow = (value: unknown, dimensionCount: number): value is SearchAnalyticsRow => {
     if (
         !isRecord(value) ||
-        typeof value.clicks !== 'number' ||
-        !Number.isFinite(value.clicks) ||
-        typeof value.ctr !== 'number' ||
-        !Number.isFinite(value.ctr) ||
-        typeof value.impressions !== 'number' ||
-        !Number.isFinite(value.impressions) ||
-        typeof value.position !== 'number' ||
-        !Number.isFinite(value.position)
+        !numericFields.every((field) => {
+            const number = value[field]
+            return typeof number === 'number' && Number.isFinite(number)
+        })
     ) {
         return false
     }
-    if (dimensionCount === 0) {
-        return value.keys === undefined || (Array.isArray(value.keys) && value.keys.length === 0)
-    }
-    if (!Array.isArray(value.keys) || value.keys.length !== dimensionCount) return false
-    for (let index = 0; index < dimensionCount; index += 1) {
-        if (typeof value.keys[index] !== 'string') return false
-    }
-    return true
+    const { keys } = value
+    if (dimensionCount === 0)
+        return keys === undefined || (Array.isArray(keys) && keys.length === 0)
+    return (
+        Array.isArray(keys) &&
+        keys.length === dimensionCount &&
+        keys.every((key) => typeof key === 'string')
+    )
 }
 
+/** The Pacific start of a `YYYY-MM-DD` day that exists in the calendar. */
 const pacificDayStart = (value: unknown): number | undefined => {
     const match = typeof value === 'string' ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(value) : null
     if (!match) return undefined
-    const [, year, month, day] = match.map(Number)
-    return zonedTime(
-        { day: day!, hour: 0, minute: 0, month: month!, second: 0, year: year! },
-        sourceTimezone,
-    )
+    const year = Number(match[1])
+    const month = Number(match[2])
+    const day = Number(match[3])
+    if (!isValidCalendarDate(year, month, day)) return undefined
+    return zonedTime({ day, hour: 0, minute: 0, month, second: 0, year }, sourceTimezone)
 }

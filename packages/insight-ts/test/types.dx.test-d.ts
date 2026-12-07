@@ -247,6 +247,43 @@ describe('query errors', () => {
         void insight.scopes.web.query({ select: { sessions: true }, time: day })
     })
 
+    it('widens query result when options.throw is optional boolean', () => {
+        const options = undefined as { readonly throw?: boolean } | undefined
+        const pending = insight.scopes.web.query({ select: { visits: true }, time: day }, options)
+        type RunResult = Awaited<typeof pending>
+        expectTypeOf<RunResult>().toExtend<
+            | { readonly aggregate: { readonly visits: number | null } }
+            | { readonly ok: true }
+            | { readonly ok: false }
+        >()
+        expectTypeOf<{ readonly ok: false }>().not.toExtend<
+            Awaited<
+                ReturnType<
+                    typeof insight.scopes.web.query<{ select: { visits: true }; time: typeof day }>
+                >
+            >
+        >()
+    })
+
+    it('marks optional groupBy, grain, and compare parts optional in the result', () => {
+        const flag = Math.random() > 0.5
+        const pending = insight.scopes.web.query({
+            ...(flag ? { compare: 'previous_period' as const } : {}),
+            groupBy: flag ? { country: true as const } : {},
+            select: { visits: true },
+            time: { ...day, ...(flag ? { grain: 'day' as const } : {}) },
+        })
+        type Result = Awaited<typeof pending>
+        expectTypeOf<Result['comparison']>().toExtend<
+            { readonly aggregate: { readonly visits: number | null } } | undefined
+        >()
+        expectTypeOf<undefined>().toExtend<Result['comparison']>()
+        expectTypeOf<undefined>().toExtend<Result['rows']>()
+        type Row = NonNullable<Result['rows']>[number]
+        expectTypeOf<undefined>().toExtend<Row['dimensions']>()
+        expectTypeOf<undefined>().toExtend<Row['time']>()
+    })
+
     it('rejects unknown Scopes', () => {
         // @ts-expect-error Scope names are inferred from configuration
         void insight.scopes.seo

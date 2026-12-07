@@ -1,22 +1,30 @@
+import { normalizeHistoryGrains } from '../core/adapter.ts'
 import {
     historyCorrupt,
     historyUnavailable,
     invalidConfiguration,
     invalidQuery,
+    isInsightError,
     unknownScope,
     type InsightError,
 } from '../core/errors.ts'
-import { mergeQuality } from '../core/quality.ts'
+import { isQuality, mergeQuality } from '../core/quality.ts'
 import type {
     AdapterExecutionResult,
     HistoryGrain,
     NormalizedMetricQuery,
     QueryQuality,
 } from '../core/schema.ts'
-import { isRecord, textEncoder, toHex } from '../core/shared.ts'
-import { normalizeTimeRange, normalizeTimestamp, type TimeRange } from '../core/time.ts'
+import { isObject, isRecord, textEncoder, toHex } from '../core/shared.ts'
+import {
+    isRepresentableTime,
+    normalizeTimeRange,
+    normalizeTimestamp,
+    parseTimestamp,
+    type TimeRange,
+} from '../core/time.ts'
 import type { InsightPlugin, PluginAdapter, PluginContext, ResolveRequest } from '../core/types.ts'
-import { floorZoned, nextZoned } from '../core/zoned.ts'
+import { floorZoned, isZonedBoundary, nextZoned } from '../core/zoned.ts'
 import { materializerFor, type HistoryPart, type Materializer } from './materialize.ts'
 
 /**
@@ -98,12 +106,11 @@ export const historyPlugin = (
         for (const [adapter, list] of targets) {
             context.serve(adapter, (query, request) => history.resolve(list, query, request))
         }
-        const controller: HistoryController = Object.freeze({
-            expire: (input: Parameters<HistoryController['expire']>[0]) => history.expire(input),
-            sync: (input: Parameters<HistoryController['sync']>[0]) => history.sync(input),
-        })
         return {
-            controller,
+            controller: Object.freeze({
+                expire: (input) => history.expire(input),
+                sync: (input) => history.sync(input),
+            } satisfies HistoryController),
             describe: () => ({
                 adapters: [...targets.keys()].map((adapter) => adapter.id),
                 grains: [...grains],
@@ -115,13 +122,13 @@ export const historyPlugin = (
 const prefix = 'history:v5'
 const rootKey = `${prefix}:targets`
 const maximumPartitions = 1000
+/** Storage operations and Provider captures one `sync` or `expire` runs at once. */
+const concurrency = 8
 /**
  * The capability name in target identities. Metrics are the only capability, and the name keeps
  * target hashes, and so stored History, stable.
  */
 const capability = 'metrics'
-/** Coarser grains answer with fewer stored rows, so they are tried first. */
-const grainPreference: readonly HistoryGrain[] = ['day', 'hour']
 
 class Target {
     hash: Promise<string> | undefined
@@ -170,15 +177,52 @@ type PartitionDocument = {
     to: string
     v: 5
 }
-type ManifestDocument = { partitions: Record<string, string> }
+/**
+ * A target's partitions: each one's end, and the end of its stored data. A partition is complete
+ * when the two match. Partitions are listed before they are written, so a crash leaves no
+ * partition `expire` cannot find.
+ */
+type ManifestDocument = { partitions: Record<string, string>; stored?: Record<string, string> }
 type RootDocument = { targets: Record<string, TargetInfo> }
+
+interface Manifest {
+    partitions: Record<string, string>
+    stored: Record<string, string>
+}
 
 interface LoadedPartition {
     document: PartitionDocument
     toMs: number
 }
 
+/** Serializes work per key within this process. */
+class Locks {
+    private readonly tails = new Map<string, Promise<void>>()
+
+    async run<T>(key: string, task: () => Promise<T>): Promise<T> {
+        const previous = this.tails.get(key)
+        let release!: () => void
+        const tail = new Promise<void>((resolve) => {
+            release = resolve
+        })
+        this.tails.set(key, tail)
+        try {
+            await previous
+            return await task()
+        } finally {
+            release()
+            if (this.tails.get(key) === tail) this.tails.delete(key)
+        }
+    }
+}
+
 class History {
+    /**
+     * A target's manifest and partitions are changed under its hash; the root under `rootKey`,
+     * only ever while holding a target lock or none, so locks cannot deadlock.
+     */
+    private readonly locks = new Locks()
+
     constructor(
         private readonly storage: HistoryStorage,
         private readonly context: PluginContext,
@@ -227,10 +271,22 @@ class History {
             }
             return this.live(adapter, query, request)
         }
-        const documents = await this.read(partitions)
+        let documents: Map<string, LoadedPartition>
+        try {
+            documents = await this.read(partitions, materializer)
+        } catch (error) {
+            // Corrupt data fails the query; a failing store only costs History its answer.
+            if (isInsightError(error)) throw error
+            if (request.source === 'history') {
+                throw historyUnavailable(`History storage failed for adapter "${adapter.id}"`, {
+                    cause: error,
+                })
+            }
+            return this.live(adapter, query, request)
+        }
         const from = Date.parse(range.from)
         const to = Date.parse(range.to)
-        const stored: HistoryPart[] = []
+        const parts: HistoryPart[] = []
         let cursor = from
         let index = 0
         for (; index < partitions.length; index += 1) {
@@ -239,14 +295,15 @@ class History {
             if (!loaded || Math.max(from, partition.start) > cursor) break
             const end = Math.min(to, loaded.toMs)
             if (end > cursor) {
-                stored.push({
+                const part: HistoryPart = {
                     payload: loaded.document.payload,
-                    ...(loaded.document.quality ? { quality: loaded.document.quality } : {}),
                     range: {
                         from: cursor === partition.start ? partition.fromIso : iso(cursor),
                         to: end === loaded.toMs ? loaded.document.to : iso(end),
                     },
-                })
+                }
+                if (loaded.document.quality) part.quality = loaded.document.quality
+                parts.push(part)
                 cursor = end
             }
             if (loaded.toMs < partition.end) {
@@ -258,13 +315,12 @@ class History {
         const gap = cursor < to && partitions.slice(index).some(({ key }) => documents.has(key))
         if (cursor < to && request.source === 'history') {
             throw historyUnavailable(
-                stored.length === 0
+                parts.length === 0
                     ? `History has no data for adapter "${adapter.id}" from ${range.from}; sync the range first`
                     : `History of adapter "${adapter.id}" covers ${range.from} to ${iso(cursor)}; sync the rest of the range first`,
             )
         }
-        if (stored.length === 0 || gap) return this.live(adapter, query, request)
-        const parts = [...stored]
+        if (parts.length === 0 || gap) return this.live(adapter, query, request)
         if (cursor < to) {
             const tail = { from: iso(cursor), to: range.to }
             const result = await this.context.execute(
@@ -272,49 +328,64 @@ class History {
                 materializer.capture(tail),
                 signalOf(request),
             )
-            parts.push({
-                ...(result.meta ? { meta: result.meta } : {}),
-                payload: materializer.store(result),
-                ...(result.quality ? { quality: result.quality } : {}),
-                range: tail,
-            })
+            const part: HistoryPart = { payload: materializer.store(result), range: tail }
+            if (result.meta) part.meta = result.meta
+            if (result.quality) part.quality = result.quality
+            parts.push(part)
         }
         const restored = materializer.restore(query, parts)
-        return {
-            ...restored,
-            quality: {
-                ...mergeQuality([restored.quality, ...parts.map((part) => part.quality)]),
-                source: cursor < to ? 'mixed' : 'history',
-            },
+        restored.quality = {
+            ...mergeQuality(parts.map((part) => part.quality)),
+            source: cursor < to ? 'mixed' : 'history',
         }
+        return restored
     }
 
-    private async read(partitions: readonly Partition[]): Promise<Map<string, LoadedPartition>> {
+    /** Read partition documents. Unparseable stored JSON fails with `INSIGHT_H4001`. */
+    private async read(
+        partitions: readonly Partition[],
+        materializer: Materializer,
+    ): Promise<Map<string, LoadedPartition>> {
+        const documents = new Map<string, LoadedPartition>()
+        if (partitions.length === 0) return documents
         const keys = partitions.map(({ key }) => key)
         let values: readonly unknown[]
-        if (this.storage.getItems) {
-            const items = new Map(
-                (await this.storage.getItems(keys)).map(({ key, value }) => [key, value]),
-            )
-            values = keys.map((key) => items.get(key))
-        } else {
-            values = await Promise.all(keys.map(async (key) => this.storage.getItem(key)))
+        try {
+            if (this.storage.getItems) {
+                const items = new Map(
+                    (await this.storage.getItems(keys)).map(({ key, value }) => [key, value]),
+                )
+                values = keys.map((key) => items.get(key))
+            } else {
+                values = await Promise.all(keys.map(async (key) => this.storage.getItem(key)))
+            }
+        } catch (error) {
+            if (error instanceof SyntaxError) throw historyCorrupt(keys[0]!, { cause: error })
+            throw error
         }
-        const documents = new Map<string, LoadedPartition>()
-        for (const [index, partition] of partitions.entries()) {
+        const { grain, timezone } = materializer
+        for (let index = 0; index < partitions.length; index += 1) {
+            const partition = partitions[index]!
+            let toMs = Number.NaN
             const document = storedDocument(
                 values[index],
                 partition.key,
-                (value): value is PartitionDocument =>
-                    value.from === partition.fromIso &&
-                    typeof value.to === 'string' &&
-                    Date.parse(value.to) > partition.start &&
-                    Date.parse(value.to) <= partition.end &&
-                    typeof value.observedAt === 'string' &&
-                    Object.hasOwn(value, 'payload') &&
-                    (value.quality === undefined || isRecord(value.quality)),
+                (value): value is PartitionDocument => {
+                    const end = parseTimestamp(value.to)
+                    if (end === undefined) return false
+                    toMs = end
+                    return (
+                        value.from === partition.fromIso &&
+                        end > partition.start &&
+                        end <= partition.end &&
+                        isZonedBoundary(end, grain, timezone) &&
+                        parseTimestamp(value.observedAt) !== undefined &&
+                        Object.hasOwn(value, 'payload') &&
+                        (value.quality === undefined || isQuality(value.quality))
+                    )
+                },
             )
-            if (document) documents.set(partition.key, { document, toMs: Date.parse(document.to) })
+            if (document) documents.set(partition.key, { document, toMs })
         }
         return documents
     }
@@ -331,20 +402,59 @@ class History {
             throw invalidQuery(`History sync range spans more than ${maximumPartitions} partitions`)
         }
         const stableLimit = floorZoned(now, materializer.grain, materializer.timezone)
-        const documents = await this.read(partitions)
-        const observedAt = iso(now)
-        let fetched = 0
-        let skipped = 0
-        const settled = await Promise.allSettled(
-            partitions.map(async (partition) => {
-                const end = Math.min(partition.end, stableLimit)
-                if (end <= partition.start) return
-                const existing = documents.get(partition.key)
-                const storedEnd = existing ? existing.toMs : partition.start
-                if (storedEnd >= end) {
-                    skipped += 1
-                    return
+        return this.locks.run(hash, async () => {
+            const manifestKey = manifestKeyOf(hash)
+            const manifest = await this.manifest(manifestKey)
+            let skipped = 0
+            // A complete partition needs no read: its manifest entry says so.
+            const open = partitions.filter((partition) => {
+                if (Math.min(partition.end, stableLimit) <= partition.start) return false
+                const end = iso(partition.end)
+                if (
+                    manifest.stored[partition.id] !== end ||
+                    manifest.partitions[partition.id] !== end
+                ) {
+                    return true
                 }
+                skipped += 1
+                return false
+            })
+            // Keep only where each stored document ends, not its payload.
+            const storedEnds = new Map<string, number>()
+            for (const [key, { toMs }] of await this.read(open, materializer)) {
+                storedEnds.set(key, toMs)
+            }
+            let changed = false
+            const list = (partition: Partition, toMs: number | undefined) => {
+                const end = iso(partition.end)
+                if (manifest.partitions[partition.id] !== end) {
+                    manifest.partitions[partition.id] = end
+                    changed = true
+                }
+                if (toMs !== undefined && manifest.stored[partition.id] !== iso(toMs)) {
+                    manifest.stored[partition.id] = iso(toMs)
+                    changed = true
+                }
+            }
+            const pending: { end: number; partition: Partition; storedEnd: number }[] = []
+            for (const partition of open) {
+                const end = Math.min(partition.end, stableLimit)
+                const storedEnd = storedEnds.get(partition.key)
+                // Record documents an earlier, interrupted sync wrote but never listed.
+                if (storedEnd !== undefined) list(partition, storedEnd)
+                if ((storedEnd ?? partition.start) >= end) skipped += 1
+                else pending.push({ end, partition, storedEnd: storedEnd ?? partition.start })
+            }
+            if (pending.length > 0) {
+                await this.register(hash, adapter)
+                for (const { partition } of pending) list(partition, storedEnds.get(partition.key))
+            }
+            if (changed) await this.writeManifest(manifestKey, manifest)
+            changed = false
+
+            const observedAt = iso(now)
+            let fetched = 0
+            const settled = await settleAll(pending, async ({ end, partition, storedEnd }) => {
                 const result = await this.context.execute(
                     adapter,
                     materializer.capture({ from: partition.fromIso, to: iso(end) }),
@@ -352,34 +462,46 @@ class History {
                 fetched += 1
                 const stableEnd = Math.min(end, provisionalLimit(result, materializer))
                 if (stableEnd <= storedEnd) return
+                // Another process may have stored more since the read; stored data only grows.
+                const latest = (await this.read([partition], materializer)).get(partition.key)
+                if (latest && latest.toMs >= stableEnd) {
+                    storedEnds.set(partition.key, latest.toMs)
+                    return
+                }
                 const document: PartitionDocument = {
                     from: partition.fromIso,
                     observedAt,
-                    payload: materializer.store(result),
-                    ...(result.quality ? { quality: result.quality } : {}),
+                    // Rows after the stable end are provisional and never stored.
+                    payload: materializer.store(result, stableEnd < end ? stableEnd : undefined),
                     to: iso(stableEnd),
                     v: 5,
                 }
+                if (result.quality) document.quality = result.quality
                 await this.storage.setItem(partition.key, document)
-                documents.set(partition.key, { document, toMs: stableEnd })
-            }),
-        )
-        // Record every stored partition, including ones an earlier interrupted sync wrote.
-        const manifestKey = `${prefix}:${hash}:partitions`
-        const manifest = await this.manifest(manifestKey)
-        let changed = false
-        for (const partition of partitions) {
-            if (!documents.has(partition.key)) continue
-            const end = iso(partition.end)
-            if (manifest[partition.id] !== end) {
-                manifest[partition.id] = end
+                storedEnds.set(partition.key, stableEnd)
+            })
+            // Unlist what this sync listed but could not store.
+            for (const { partition } of pending) {
+                const toMs = storedEnds.get(partition.key)
+                if (toMs !== undefined) {
+                    list(partition, toMs)
+                    continue
+                }
+                delete manifest.partitions[partition.id]
+                delete manifest.stored[partition.id]
                 changed = true
             }
-        }
-        if (changed) await this.storage.setItem(manifestKey, { partitions: manifest, v: 5 })
-        const failure = settled.find((result) => result.status === 'rejected')
-        if (failure) throw failure.reason
-        return { fetched, skipped }
+            if (changed) {
+                if (Object.keys(manifest.partitions).length === 0) {
+                    await this.storage.removeItem(manifestKey)
+                    await this.unregister(hash)
+                } else {
+                    await this.writeManifest(manifestKey, manifest)
+                }
+            }
+            throwFirstFailure(settled)
+            return { fetched, skipped }
+        })
     }
 
     async sync(
@@ -394,22 +516,11 @@ class History {
             .filter(([adapter]) => selects(selection, adapter.scope, adapter.id))
             .flatMap(([, targets]) => targets)
         const now = this.context.now().getTime()
-        const results = await Promise.allSettled(
-            selected.map((target) => this.syncTarget(target, range, now)),
-        )
-        const root = await this.root()
-        const hashes = await Promise.all(selected.map((target) => target.key()))
-        let registered = false
-        for (const [index, target] of selected.entries()) {
-            const hash = hashes[index]!
-            if (Object.hasOwn(root, hash)) continue
-            root[hash] = { adapter: target.adapter.id, capability, scope: target.adapter.scope }
-            registered = true
-        }
-        if (registered) await this.storage.setItem(rootKey, { targets: root, v: 5 })
+        const settled = await settleAll(selected, (target) => this.syncTarget(target, range, now))
+        throwFirstFailure(settled)
         const total = { fetched: 0, skipped: 0 }
-        for (const result of results) {
-            if (result.status === 'rejected') throw result.reason
+        for (const result of settled) {
+            if (result.status !== 'fulfilled') continue
             total.fetched += result.value.fetched
             total.skipped += result.value.skipped
         }
@@ -420,60 +531,83 @@ class History {
         const input = requireOptions(options, 'History expire')
         const before = Date.parse(normalizeTimestamp(input.before, 'History expire before'))
         const selection = selectionOf(input, [...this.targets.keys()], invalidQuery)
-        const root = await this.root()
-        const removed = await Promise.all(
-            Object.entries(root)
-                .filter(
-                    ([, info]) =>
-                        selects(this.configured, info.scope, info.adapter) &&
-                        selects(selection, info.scope, info.adapter),
+        const hashes = Object.entries(await this.root())
+            .filter(
+                ([, info]) =>
+                    selects(this.configured, info.scope, info.adapter) &&
+                    selects(selection, info.scope, info.adapter),
+            )
+            .map(([hash]) => hash)
+        const settled = await settleAll(hashes, (hash) =>
+            this.locks.run(hash, async () => {
+                const manifestKey = manifestKeyOf(hash)
+                const manifest = await this.manifest(manifestKey)
+                const expired = Object.keys(manifest.partitions).filter(
+                    (id) => parseTimestamp(manifest.partitions[id])! <= before,
                 )
-                .map(async ([hash]) => {
-                    const manifestKey = `${prefix}:${hash}:partitions`
-                    const manifest = await this.manifest(manifestKey)
-                    const expired = Object.keys(manifest).filter(
-                        (id) => Date.parse(manifest[id]!) <= before,
-                    )
-                    if (expired.length === 0) return { count: 0, empty: false, hash }
-                    await Promise.all(
-                        expired.map(async (id) =>
-                            this.storage.removeItem(`${prefix}:${hash}:${id}`),
-                        ),
-                    )
-                    for (const id of expired) delete manifest[id]
-                    const empty = Object.keys(manifest).length === 0
-                    await (empty
-                        ? this.storage.removeItem(manifestKey)
-                        : this.storage.setItem(manifestKey, { partitions: manifest, v: 5 }))
-                    return { count: expired.length, empty, hash }
-                }),
+                const removed = await settleAll(expired, (id) =>
+                    Promise.resolve(this.storage.removeItem(`${prefix}:${hash}:${id}`)),
+                )
+                let deleted = 0
+                for (let index = 0; index < expired.length; index += 1) {
+                    if (removed[index]!.status !== 'fulfilled') continue
+                    const id = expired[index]!
+                    delete manifest.partitions[id]
+                    delete manifest.stored[id]
+                    deleted += 1
+                }
+                // A target without partitions leaves neither a manifest nor a root entry.
+                if (Object.keys(manifest.partitions).length === 0) {
+                    if (deleted > 0) await this.storage.removeItem(manifestKey)
+                    await this.unregister(hash)
+                } else if (deleted > 0) {
+                    await this.writeManifest(manifestKey, manifest)
+                }
+                throwFirstFailure(removed)
+                return deleted
+            }),
         )
-        const emptied = removed.filter(({ empty }) => empty)
-        if (emptied.length > 0) {
-            for (const { hash } of emptied) delete root[hash]
-            await (Object.keys(root).length === 0
-                ? this.storage.removeItem(rootKey)
-                : this.storage.setItem(rootKey, { targets: root, v: 5 }))
-        }
-        return { deleted: removed.reduce((total, { count }) => total + count, 0) }
+        throwFirstFailure(settled)
+        let deleted = 0
+        for (const result of settled) if (result.status === 'fulfilled') deleted += result.value
+        return { deleted }
     }
 
-    /** The stored partitions of one target, by partition id: a copy the caller may change. */
-    private async manifest(key: string): Promise<Record<string, string>> {
+    private async readItem(key: string): Promise<unknown> {
+        try {
+            return await this.storage.getItem(key)
+        } catch (cause) {
+            if (cause instanceof SyntaxError) throw historyCorrupt(key, { cause })
+            throw cause
+        }
+    }
+
+    /** A target's stored partitions: a copy the caller may change. */
+    private async manifest(key: string): Promise<Manifest> {
         const document = storedDocument(
-            await this.storage.getItem(key),
+            await this.readItem(key),
             key,
             (value): value is ManifestDocument =>
-                isRecord(value.partitions) &&
-                Object.values(value.partitions).every((end) => typeof end === 'string'),
+                isTimestampRecord(value.partitions) &&
+                (value.stored === undefined || isTimestampRecord(value.stored)),
         )
-        return { ...document?.partitions }
+        return { partitions: { ...document?.partitions }, stored: { ...document?.stored } }
+    }
+
+    private writeManifest(key: string, manifest: Manifest): Promise<unknown> {
+        return Promise.resolve(
+            this.storage.setItem(key, {
+                partitions: manifest.partitions,
+                stored: manifest.stored,
+                v: 5,
+            }),
+        )
     }
 
     /** Every target History has stored, by hash: a copy the caller may change. */
     private async root(): Promise<Record<string, TargetInfo>> {
         const document = storedDocument(
-            await this.storage.getItem(rootKey),
+            await this.readItem(rootKey),
             rootKey,
             (value): value is RootDocument =>
                 isRecord(value.targets) &&
@@ -486,6 +620,27 @@ class History {
                 ),
         )
         return { ...document?.targets }
+    }
+
+    /** List a target in the root before its first partition is written. */
+    private register(hash: string, adapter: PluginAdapter): Promise<void> {
+        return this.locks.run(rootKey, async () => {
+            const root = await this.root()
+            if (Object.hasOwn(root, hash)) return
+            root[hash] = { adapter: adapter.id, capability, scope: adapter.scope }
+            await this.storage.setItem(rootKey, { targets: root, v: 5 })
+        })
+    }
+
+    private unregister(hash: string): Promise<void> {
+        return this.locks.run(rootKey, async () => {
+            const root = await this.root()
+            if (!Object.hasOwn(root, hash)) return
+            delete root[hash]
+            await (Object.keys(root).length === 0
+                ? this.storage.removeItem(rootKey)
+                : this.storage.setItem(rootKey, { targets: root, v: 5 }))
+        })
     }
 }
 
@@ -502,6 +657,39 @@ const storedDocument = <TDocument extends Record<string, unknown>>(
     if (!isRecord(value) || value.v !== 5 || !valid(value)) throw historyCorrupt(location)
     return value
 }
+
+const isTimestampRecord = (value: unknown): value is Record<string, string> =>
+    isRecord(value) && Object.values(value).every((time) => parseTimestamp(time) !== undefined)
+
+/** Run `task` for every item, at most `concurrency` at once, and settle each. */
+const settleAll = async <T, R>(
+    items: readonly T[],
+    task: (item: T) => Promise<R>,
+): Promise<PromiseSettledResult<R>[]> => {
+    const results: PromiseSettledResult<R>[] = []
+    let next = 0
+    const work = async () => {
+        while (next < items.length) {
+            const index = next
+            next += 1
+            try {
+                // Each worker runs its items one after another; the workers run concurrently.
+                // oxlint-disable-next-line no-await-in-loop
+                results[index] = { status: 'fulfilled', value: await task(items[index]!) }
+            } catch (reason) {
+                results[index] = { reason, status: 'rejected' }
+            }
+        }
+    }
+    await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, work))
+    return results
+}
+
+const throwFirstFailure = (results: readonly PromiseSettledResult<unknown>[]): void => {
+    for (const result of results) if (result.status === 'rejected') throw result.reason
+}
+
+const manifestKeyOf = (hash: string) => `${prefix}:${hash}:partitions`
 
 const signalOf = (request: ResolveRequest): { signal?: AbortSignal } =>
     request.signal ? { signal: request.signal } : {}
@@ -520,6 +708,9 @@ const partitionsFor = (
         if (partitions.length === maximumPartitions) return undefined
         const end = nextZoned(start, unit, materializer.timezone)
         if (end <= start) throw invalidConfiguration('History cannot partition this time zone')
+        if (!isRepresentableTime(start) || !isRepresentableTime(end)) {
+            throw invalidQuery('History partition range exceeds representable timestamp bounds')
+        }
         const fromIso = iso(start)
         const id = compact(fromIso)
         partitions.push({ end, fromIso, id, key: `${prefix}:${hash}:${id}`, start })
@@ -537,15 +728,11 @@ const provisionalLimit = (result: AdapterExecutionResult, materializer: Material
 }
 
 const grainsOf = (value: unknown): readonly HistoryGrain[] => {
-    if (value === undefined) return ['day']
-    if (
-        !Array.isArray(value) ||
-        value.length === 0 ||
-        !value.every((grain) => grain === 'day' || grain === 'hour')
-    ) {
+    const grains = value === undefined ? ['day' as const] : normalizeHistoryGrains(value)
+    if (!grains) {
         throw invalidConfiguration('historyPlugin grains must list "day", "hour", or both')
     }
-    return grainPreference.filter((grain) => value.includes(grain))
+    return grains
 }
 
 /**
@@ -579,7 +766,10 @@ const selectionOf = (
         if (!adapter) throw invalid(`Unknown History adapter "${id}"`)
         if (!adapter.definition.history) throw invalid(`Adapter "${id}" does not support History`)
     }
-    return { ...(ids ? { adapters: ids } : {}), ...(scopes ? { scopes } : {}) }
+    const selection: HistorySelection = {}
+    if (ids) selection.adapters = ids
+    if (scopes) selection.scopes = scopes
+    return selection
 }
 
 const selects = (selection: HistorySelection, scope: string, adapter: string): boolean =>
@@ -592,9 +782,9 @@ const requireOptions = (value: unknown, name: string): Record<string, unknown> =
 }
 
 const requireStorage = (options: HistoryPluginOptions): HistoryStorage => {
-    const storage: unknown = isRecord(options) ? options.storage : undefined
+    const storage: unknown = isObject(options) ? options.storage : undefined
     if (
-        !isRecord(storage) ||
+        !isObject(storage) ||
         typeof storage.getItem !== 'function' ||
         typeof storage.setItem !== 'function' ||
         typeof storage.removeItem !== 'function' ||
@@ -608,10 +798,4 @@ const requireStorage = (options: HistoryPluginOptions): HistoryStorage => {
 const iso = (time: number): string => new Date(time).toISOString()
 
 /** `2026-11-01T07:00:00.000Z` becomes `20261101T070000Z`, a key segment every KV store accepts. */
-const compact = (isoTime: string): string =>
-    isoTime.length === 24
-        ? `${isoTime.slice(0, 4)}${isoTime.slice(5, 7)}${isoTime.slice(8, 13)}${isoTime.slice(14, 16)}${isoTime.slice(17, 19)}Z`
-        : isoTime
-              .replaceAll('-', '')
-              .replaceAll(':', '')
-              .replace(/\.\d{3}Z$/, 'Z')
+const compact = (isoTime: string): string => isoTime.replaceAll(/[-:]|\.\d{3}/g, '')

@@ -1,3 +1,5 @@
+/* oxlint-disable vitest/expect-expect -- compile errors are asserted with @ts-expect-error */
+
 import {
     createInsight,
     defineInsightConfig,
@@ -5,23 +7,27 @@ import {
     type InsightConfigOptions,
     type ProviderDefinition,
     type QueryTimeInput,
-} from '../src/core/index.ts'
-import { insightDiagnostics, type InsightDiagnosticCode } from '../src/diagnostics/index.ts'
-import { eventsPlugin, type EventDestination } from '../src/events/index.ts'
-import { historyPlugin, type HistoryStorage } from '../src/history/index.ts'
-import nuxtInsightModule, { type NuxtInsightModuleOptions } from '../src/integrations/nuxt/index.ts'
-import { otelPlugin } from '../src/integrations/opentelemetry/index.ts'
-import { defineMetricAdapter } from '../src/metrics/index.ts'
+} from 'insight-ts'
 import {
     cloudflareAnalyticsEngine,
     cloudflareAnalyticsEngineEvents,
     cloudflareWebAnalytics,
     cloudflareWorkersObservability,
-} from '../src/providers/cloudflare/index.ts'
+} from 'insight-ts/cloudflare'
+import { insightDiagnostics, type InsightDiagnosticCode } from 'insight-ts/diagnostics'
+import { eventsPlugin, type EventDestination } from 'insight-ts/events'
 import {
     googleSearchConsole,
     type GoogleSearchConsoleOptions,
-} from '../src/providers/google-search-console/index.ts'
+} from 'insight-ts/google-search-console'
+import { historyPlugin, type HistoryStorage } from 'insight-ts/history'
+import { defineMetricAdapter } from 'insight-ts/metrics'
+import nuxtInsightModule, { type NuxtInsightModuleOptions } from 'insight-ts/nuxt'
+import { otelPlugin } from 'insight-ts/opentelemetry'
+// Imports use the package name: `tsconfig.json` maps it to the sources, and
+// `tsconfig.dist.json` checks the same file against the built declarations without
+// `exactOptionalPropertyTypes`, as a consumer's default compiler options would.
+import { describe, expectTypeOf, it } from 'vitest'
 
 const time = { from: '2026-08-01T00:00:00Z', to: '2026-08-02T00:00:00Z' } as const
 const provider = defineProvider({
@@ -172,4 +178,9 @@ const providerBatch: ProviderDefinition = {
 
 void obsolete
 void providerBatch
-void verifyPublicTypes
+
+describe('public types', () => {
+    it('compiles every entrypoint as a consumer uses it', () => {
+        expectTypeOf(verifyPublicTypes).returns.resolves.toBeVoid()
+    })
+})

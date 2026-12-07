@@ -1,10 +1,11 @@
 # Test suite notes
 
-Tests act as executable product contracts: an internal refactor must not force edits to `contract.*.test.ts`, `protocol.*.test.ts`, `types.public.ts`, or `scripts/test-consumers.ts` unless a public contract changed intentionally.
+Tests act as executable product contracts: an internal refactor must not force edits to `contract.*.test.ts`, `protocol.*.test.ts`, `types.*.test-d.ts`, or `scripts/test-consumers.ts` unless a public contract changed intentionally.
 
 - **Assert behavior, not source shape.** Verify returned values, `InsightError` / `ProviderError` codes, I/O counts, and deterministic outputs using fixtures and an injected clock (`createInsight({ now })`).
-- **Suite layout.** By file prefix: `contract.*` (public runtime semantics), `protocol.*` (Provider request/response mapping), `types.public.ts` (type inference checked by `typecheck`), `integration.*` (History KV, browser relay, OTel, Nuxt build), `internal.*` (module boundaries & retry mechanics), `benchmark/*.bench.ts` (hot paths).
-- **Build prerequisite.** `integration.nuxt.test.ts` and `scripts/test-consumers.ts` consume the built `packages/insight-ts/dist/` package—run `bun run build:sdk` first. You can filter consumer checks by name (e.g., `bun packages/insight-ts/scripts/test-consumers.ts core-ts7 nuxt-nitro3`).
+- **Suite layout.** By file prefix: `contract.*` (public runtime semantics), `protocol.*` (Provider request/response mapping), `types.*.test-d.ts` (type inference, checked by Vitest's typecheck), `integration.*` (History KV, browser relay, OTel, Nuxt build), `internal.*` (module boundaries, retry and HTTP mechanics, zoned time and quality units, Nuxt's Nitro configuration), `benchmark/*.bench.ts` (hot paths and scale cases).
+- **Public types against the build.** `types.public.test-d.ts` imports entrypoints by package name. `tsconfig.json` maps those names to `src/`; `tsconfig.dist.json`, run by `bun run typecheck`, checks the same file against `dist/*.d.ts` with `exactOptionalPropertyTypes: false`, as a consumer's default compiler options would.
+- **Build prerequisite.** `integration.nuxt.test.ts`, the `dist` typecheck, and `scripts/test-consumers.ts` consume the built `packages/insight-ts/dist/` package—run `bun run build:sdk` first. You can filter consumer checks by name (e.g., `bun packages/insight-ts/scripts/test-consumers.ts core-ts7 nuxt-nitro3`).
 
 ## Live Provider checks
 

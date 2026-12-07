@@ -355,7 +355,7 @@ describe('History', () => {
         expect(execute).toHaveBeenCalledOnce()
         expect(execute.mock.calls[0]![0].time.from).toBe('2026-08-08T00:00:00.000Z')
         expect(partial.meta.quality).toEqual({ source: 'mixed' })
-        expect(partial.meta.freshness).toEqual({ provisionalFrom: '2026-08-08T00:00:00Z' })
+        expect(partial.meta.freshness).toEqual({ provisionalFrom: '2026-08-08T00:00:00.000Z' })
 
         provisional = '2026-08-12T00:00:00Z'
         clock = new Date('2026-08-12T01:00:00Z')
@@ -453,6 +453,61 @@ describe('History', () => {
         await expect(
             insight.history.sync({ range: { from: '2026-08-01', to: '2026-08-02' } }),
         ).rejects.toMatchObject({ code: 'INSIGHT_Q2001' })
+    })
+
+    it.each([
+        ['unparseable JSON', () => '{"v":5,"from":'],
+        [
+            'a malformed quality',
+            (document: Record<string, unknown>) => ({ ...document, quality: { source: 'bogus' } }),
+        ],
+        [
+            'a non-numeric Metric value',
+            (document: Record<string, unknown>) => ({
+                ...document,
+                payload: Array.isArray(document.payload)
+                    ? document.payload.map((row: unknown) =>
+                          Array.isArray(row) ? [...row.slice(0, -1), 'NaN'] : row,
+                      )
+                    : document.payload,
+            }),
+        ],
+    ])('fails a query over a partition with %s', async (_name, corrupt) => {
+        const { execute, insight, kv } = setup()
+        await insight.history.sync({ range: august(1, 10) })
+        const key = (await kv.raw.getKeys()).find((stored) => /\d{8}T\d{6}Z$/.test(stored))!
+        const document: unknown = await kv.raw.getItem(key)
+        if (typeof document !== 'object' || document === null) throw new TypeError('No document')
+        await kv.raw.setItem(key, corrupt({ ...document }))
+        execute.mockClear()
+
+        await expect(
+            insight.query({ select: { requests: true }, source: 'history', time: august(1, 9) }),
+        ).rejects.toMatchObject({ code: 'INSIGHT_H4001' })
+        expect(execute).not.toHaveBeenCalled()
+    })
+
+    it('leaves consistent manifests when sync and expire run concurrently', async () => {
+        const { execute, insight, kv, live } = setup()
+
+        await Promise.all([
+            insight.history.sync({ range: august(1, 10) }),
+            insight.history.sync({ range: august(1, 10) }),
+            insight.history.expire({ before: '2026-08-05T00:00:00Z' }),
+        ])
+        await insight.history.sync({ range: august(1, 10) })
+        execute.mockClear()
+
+        const total = { select: { requests: true }, time: august(1, 10) } as const
+        await same(insight.query(total), live.query(total))
+        expect(execute).not.toHaveBeenCalled()
+
+        // Every stored document is reachable from a manifest, so expiry removes them all.
+        await Promise.all([
+            insight.history.expire({ before: '2026-09-01T00:00:00Z' }),
+            insight.history.expire({ before: '2026-09-01T00:00:00Z' }),
+        ])
+        expect(await kv.raw.getKeys()).toEqual([])
     })
 
     it('rejects History configuration the adapters cannot store exactly', () => {

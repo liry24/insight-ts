@@ -3,7 +3,9 @@ import type { CreateInsightOptions, InsightPlugin } from './types.ts'
 
 /**
  * Define the options for `createInsight`. A function runs on first use, inside the server runtime,
- * so it can read runtime configuration and secrets.
+ * so it can read runtime configuration and secrets. The function must be synchronous: it returns
+ * the options, not a `Promise` of them; resolve asynchronous secrets inside Provider callbacks such
+ * as `getAccessToken`.
  *
  * @example
  * ```ts

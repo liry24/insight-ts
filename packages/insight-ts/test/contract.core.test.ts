@@ -16,7 +16,11 @@ import {
     type ResolveRequest,
     type TimeRange,
 } from '../src/core/index.ts'
-import { formatDiagnostic, insightDiagnostics } from '../src/diagnostics/index.ts'
+import {
+    formatDiagnostic,
+    insightDiagnostics,
+    warningDiagnostic,
+} from '../src/diagnostics/index.ts'
 import {
     defineMetricAdapter,
     type AdapterExecutionContext,
@@ -568,7 +572,7 @@ describe('hooks', () => {
         })
     })
 
-    it('reports validation and Provider failures to onError, and hook exceptions fail the query', async () => {
+    it('reports validation and Provider failures to onError, and only before-hook exceptions fail the query', async () => {
         const onError = vi.fn<NonNullable<InsightHooks['onError']>>()
         const failure = new Error('down')
         const insight = createInsight({
@@ -581,22 +585,40 @@ describe('hooks', () => {
             ],
         })
         const hookFailure = new Error('hook failed')
-        const strict = createInsight({
-            hooks: {
-                afterQuery: () => {
-                    throw hookFailure
-                },
-            },
+        const throwing = () => {
+            throw hookFailure
+        }
+        const observed = createInsight({
+            hooks: { afterAdapter: throwing, afterQuery: throwing, onError: throwing },
             providers: [usageProvider(() => ({ aggregate: { spent: 1 } }))],
         })
-
-        // @ts-expect-error invalid queries are rejected by the types too
-        await expect(insight.query({ select: { missing: true }, time })).rejects.toMatchObject({
-            code: 'INSIGHT_Q2002',
+        const guarded = createInsight({
+            hooks: { beforeQuery: throwing },
+            providers: [usageProvider(() => ({ aggregate: { spent: 1 } }))],
         })
-        await expect(insight.query(spent('down'))).rejects.toBe(failure)
-        await expect(strict.query(spent('acme'))).rejects.toBe(hookFailure)
+        const reportError = vi.fn<(error: unknown) => void>()
+        vi.stubGlobal('reportError', reportError)
 
+        try {
+            // @ts-expect-error invalid queries are rejected by the types too
+            await expect(insight.query({ select: { missing: true }, time })).rejects.toMatchObject({
+                code: 'INSIGHT_Q2002',
+            })
+            await expect(insight.query(spent('down'))).rejects.toBe(failure)
+            await expect(observed.query(spent('acme'))).resolves.toMatchObject({
+                aggregate: { spent: 1 },
+            })
+            await expect(observed.query(spent('acme'), { throw: false })).resolves.toMatchObject({
+                ok: true,
+            })
+            await expect(guarded.query(spent('acme'))).rejects.toBe(hookFailure)
+        } finally {
+            vi.unstubAllGlobals()
+        }
+
+        // Each observed query reports its `afterAdapter` and `afterQuery` exceptions.
+        expect(reportError).toHaveBeenCalledTimes(4)
+        expect(reportError).toHaveBeenCalledWith(hookFailure)
         expect(onError).toHaveBeenCalledTimes(2)
         expect(onError.mock.calls[0]?.[0]).toEqual({
             error: expect.objectContaining({ code: 'INSIGHT_Q2002' }),
@@ -703,5 +725,147 @@ describe('client description', () => {
             },
         })
         expect(execute).not.toHaveBeenCalled()
+    })
+})
+
+describe('audit regressions', () => {
+    const grouped = (execute: Execute, sortable?: boolean) =>
+        createInsight({
+            providers: [
+                defineProvider({
+                    adapters: {
+                        usage: defineMetricAdapter({
+                            dimensions: { account: { operators: ['eq', 'ne'], type: 'string' } },
+                            execute,
+                            metrics: {
+                                spent: sortable === undefined ? {} : { sortable },
+                                units: {},
+                            },
+                        }),
+                    },
+                    id: 'app',
+                }),
+            ],
+        })
+
+    it('rejects non-value filters and prototype names without reaching the adapter', async () => {
+        const execute = vi.fn<Execute>(() => ({ aggregate: { spent: 1 } }))
+        const insight = grouped(execute)
+
+        await Promise.all([
+            expect(
+                // @ts-expect-error a RegExp is not a dimension value
+                insight.query({ select: { spent: true }, time, where: { account: /a/ } }),
+            ).rejects.toMatchObject({ code: 'INSIGHT_Q2001' }),
+            expect(
+                // @ts-expect-error a field condition needs an operator
+                insight.query({ select: { spent: true }, time, where: { account: {} } }),
+            ).rejects.toMatchObject({ code: 'INSIGHT_Q2001' }),
+            expect(
+                // @ts-expect-error prototype members are not Metrics
+                insight.query({ select: { toString: true }, time }),
+            ).rejects.toMatchObject({ code: 'INSIGHT_Q2002' }),
+            expect(
+                // @ts-expect-error prototype members are not dimensions
+                insight.query({ select: { spent: true }, time, where: { constructor: 'x' } }),
+            ).rejects.toMatchObject({ code: 'INSIGHT_Q2003' }),
+        ])
+        expect(execute).not.toHaveBeenCalled()
+
+        await insight.query({
+            select: { spent: true },
+            time,
+            where: { OR: [{ account: 'a' }, { account: { ne: 'b' } }] },
+        })
+        expect(execute.mock.calls[0]?.[0].where).toEqual({
+            filters: [
+                { field: 'account', operator: 'eq', value: 'a' },
+                { field: 'account', operator: 'ne', value: 'b' },
+            ],
+            operator: 'or',
+        })
+    })
+
+    it('refuses to order by a Metric the adapter declares not sortable', async () => {
+        const execute = vi.fn<Execute>(() => ({ aggregate: { spent: 1, units: 1 }, rows: [] }))
+        const insight = grouped(execute, false)
+
+        await expect(
+            insight.query({
+                groupBy: { account: true },
+                orderBy: { spent: 'desc' },
+                select: { spent: true },
+                time,
+            }),
+        ).rejects.toMatchObject({ code: 'INSIGHT_Q2004' })
+        await insight.query({
+            groupBy: { account: true },
+            orderBy: { units: 'desc' },
+            select: { spent: true, units: true },
+            time,
+        })
+        expect(execute).toHaveBeenCalledOnce()
+    })
+
+    it('gives each caller of a shared execution its own copy of the result', async () => {
+        // structuredClone would throw on a function a JavaScript adapter adds; sharing must not.
+        const meta = { cursor: () => 'next', temporal: { bucketTimezone: 'UTC' } }
+        const execute = vi.fn<Execute>(() => ({
+            aggregate: { spent: 2, units: 1 },
+            meta,
+            rows: [{ dimensions: { account: 'acme' }, metrics: { spent: 2, units: 1 } }],
+        }))
+        const insight = grouped(execute)
+        const query = {
+            groupBy: { account: true },
+            select: { spent: true, units: true },
+            time,
+        } as const
+
+        const [first, second] = await Promise.all([insight.query(query), insight.query(query)])
+
+        expect(execute).toHaveBeenCalledOnce()
+        expect(second).toEqual(first)
+        expect(second.rows[0]).not.toBe(first.rows[0])
+        expect(second.rows[0]?.metrics).not.toBe(first.rows[0]?.metrics)
+        expect(second.meta).not.toBe(first.meta)
+    })
+
+    it('recognizes errors and warnings from another copy of the package', () => {
+        const foreign = Object.defineProperties(new Error('Unavailable'), {
+            code: { value: 'INSIGHT_P5002' },
+            retryable: { value: true },
+            [Symbol.for('insight-ts.ProviderError')]: { value: true },
+        })
+        expect(isProviderError(foreign)).toBe(true)
+        expect(isInsightError(foreign)).toBe(true)
+        expect(isProviderError(new Error('plain'))).toBe(false)
+
+        const builtIn = warningDiagnostic({ code: 'INSIGHT_W6001', message: 'Sampled' })
+        expect(insightDiagnostics.INSIGHT_W6001.is(builtIn)).toBe(true)
+        expect(builtIn).toMatchObject({ code: 'INSIGHT_W6001', fix: expect.any(String) })
+        const custom = warningDiagnostic({ code: 'APP_W1', message: 'Custom' })
+        expect(insightDiagnostics.is(custom)).toBe(false)
+        expect(custom).toMatchObject({ code: 'APP_W1', message: 'Custom' })
+    })
+
+    it('drains queued queries without stack overflow when execute throws synchronously', async () => {
+        const execute = vi.fn<Execute>(() => {
+            throw new Error('sync boom')
+        })
+        const insight = grouped(execute)
+        const results = await Promise.allSettled(
+            Array.from({ length: 30 }, (_, index) =>
+                insight.query({
+                    select: { spent: true },
+                    time: {
+                        from: new Date(Date.UTC(2026, 7, 1, 0, index)).toISOString(),
+                        to: new Date(Date.UTC(2026, 7, 1, 0, index + 1)).toISOString(),
+                    },
+                }),
+            ),
+        )
+        expect(execute).toHaveBeenCalledTimes(30)
+        expect(results.every((r) => r.status === 'rejected')).toBe(true)
     })
 })

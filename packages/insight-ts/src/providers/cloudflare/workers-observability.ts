@@ -8,7 +8,8 @@ import type {
     QueryQuality,
 } from '../../core/schema.ts'
 import { compareStrings, isRecord } from '../../core/shared.ts'
-import { fetchWithRetry } from '../shared/fetch-with-retry.ts'
+import { dayMs, hourMs, minuteMs, weekMs } from '../../core/time.ts'
+import { postRequest } from '../shared/http.ts'
 import {
     accountEndpoint,
     apiError,
@@ -18,15 +19,15 @@ import {
     graphqlErrors,
     malformed,
     number,
-    readJson,
+    partialError,
     reportMeta,
     requireCredentials,
     requireUtc,
-    partialError,
     text,
     utcTimestamp,
     withSampling,
     type CloudflareCredentials,
+    type Credentials,
 } from './shared.ts'
 
 /** The options of `cloudflareWorkersObservability`. The API token needs Workers Observability Read. */
@@ -37,14 +38,6 @@ export interface CloudflareWorkersObservabilityOptions extends CloudflareCredent
     history?: false | MetricHistoryOptions
 }
 
-interface TelemetryFilter {
-    key: string
-    kind: 'filter'
-    operation: string
-    type: 'boolean' | 'number' | 'string'
-    value?: boolean | number | string
-}
-
 interface TelemetryResponse {
     payload: unknown
     result: Record<string, unknown>
@@ -52,10 +45,14 @@ interface TelemetryResponse {
 
 interface MetricRequest {
     batchKey: string
-    body: Record<string, unknown>
     calculations: readonly Record<string, unknown>[]
+    credentials: Credentials
+    granularity: number | undefined
     query: NormalizedMetricQuery
 }
+
+/** The most buckets one telemetry query returns. */
+const maximumBuckets = 1000
 
 /**
  * Query Workers invocation Metrics through the Workers Observability telemetry API. Rows need a
@@ -76,13 +73,60 @@ export type CloudflareWorkersObservabilityProvider = ReturnType<
 
 const workersMetricsAdapter = (options: CloudflareWorkersObservabilityOptions) => {
     const batch = createBatcher<MetricRequest, MetricAdapterOutput>(async (requests, signal) => {
-        const response = await telemetryQuery(options, metricBody(requests), signal)
-        return requests.map(({ query }) => captureResult(() => metricReport(query, response)))
+        // Group by granularity; aggregate-only requests hitchhike on the first timeseries group.
+        const groups = new Map<number, { indices: number[]; requests: MetricRequest[] }>()
+        const aggregateOnly: { index: number; request: MetricRequest }[] = []
+        for (const [index, request] of requests.entries()) {
+            if (request.granularity === undefined) {
+                aggregateOnly.push({ index, request })
+            } else {
+                const existing = groups.get(request.granularity)
+                if (existing) {
+                    existing.indices.push(index)
+                    existing.requests.push(request)
+                } else {
+                    groups.set(request.granularity, { indices: [index], requests: [request] })
+                }
+            }
+        }
+        const batches: { indices: number[]; requests: MetricRequest[] }[] = [...groups.values()]
+        if (aggregateOnly.length > 0) {
+            const target = batches[0]
+            if (target) {
+                for (const item of aggregateOnly) {
+                    target.indices.push(item.index)
+                    target.requests.push(item.request)
+                }
+            } else {
+                batches.push({
+                    indices: aggregateOnly.map((item) => item.index),
+                    requests: aggregateOnly.map((item) => item.request),
+                })
+            }
+        }
+        const results: PromiseSettledResult<MetricAdapterOutput>[] = []
+        await Promise.all(
+            batches.map(async (group) => {
+                try {
+                    const response = await telemetryQuery(options, group.requests, signal)
+                    for (const [position, index] of group.indices.entries()) {
+                        results[index] = captureResult(() =>
+                            metricReport(group.requests[position]!.query, response),
+                        )
+                    }
+                } catch (reason) {
+                    for (const index of group.indices) {
+                        results[index] = { reason, status: 'rejected' }
+                    }
+                }
+            }),
+        )
+        return results
     })
     return defineMetricAdapter({
         execute(query, { signal }) {
-            requireCredentials(options, 'Workers Observability')
-            return batch(metricRequest(options, query), signal)
+            const credentials = requireCredentials(options, 'Workers Observability')
+            return batch(metricRequest(options, query, credentials), signal)
         },
         history: options.history ?? { grains: ['day', 'hour'] },
         metrics: {
@@ -102,9 +146,14 @@ const workersMetricsAdapter = (options: CloudflareWorkersObservabilityOptions) =
     })
 }
 
+/**
+ * Requests for the same account, range, datasets, and buckets share one telemetry query, whatever
+ * parts each needs: the query returns the aggregate and the series together.
+ */
 const metricRequest = (
     options: CloudflareWorkersObservabilityOptions,
     query: NormalizedMetricQuery,
+    credentials: Credentials,
 ): MetricRequest => {
     requireUtc(query, 'Workers metrics')
     const calculations = query.metrics.map((metric) =>
@@ -112,45 +161,58 @@ const metricRequest = (
             ? { alias: metric, operator: 'count' }
             : { alias: metric, key: '$metadata.duration', keyType: 'number', operator: 'p95' },
     )
-    const includeRows = query.include.rows
-    const granularity = includeRows ? telemetryGranularity(query) : undefined
-    const filters = [telemetryFilter('$metadata.type', 'eq', 'cf-worker-event')]
-    const parameters = { datasets: options.datasets ?? [], filterCombination: 'and', filters }
-    const base = {
-        ...telemetryBody(query.time, filters),
-        chart: includeRows,
-        chartType: includeRows
-            ? query.include.aggregate
-                ? 'timeseries_and_aggregate'
-                : 'timeseries'
-            : 'aggregate',
-        ...(includeRows ? { granularity } : { ignoreSeries: true }),
-        parameters,
-    }
+    const granularity = query.include.rows ? telemetryGranularity(query) : undefined
     return {
-        batchKey: JSON.stringify(base),
-        body: { ...base, parameters: { ...parameters, calculations } },
+        batchKey: JSON.stringify([
+            credentials.key,
+            query.time.from,
+            query.time.to,
+            options.datasets ?? [],
+        ]),
         calculations,
+        credentials,
+        granularity,
         query,
     }
 }
 
-/** Requests with the same range and shape share one telemetry query with merged calculations. */
-const metricBody = (requests: readonly MetricRequest[]): Record<string, unknown> => {
+const metricBody = (
+    options: CloudflareWorkersObservabilityOptions,
+    requests: readonly MetricRequest[],
+): object => {
     const first = requests[0]!
-    if (requests.length === 1) return first.body
     const calculations = new Map<string, Record<string, unknown>>()
+    let aggregate = false
     for (const request of requests) {
+        if (request.query.include.aggregate) aggregate = true
         for (const calculation of request.calculations) {
             calculations.set(text(calculation.alias), calculation)
         }
     }
+    const granularity = requests.find((request) => request.granularity !== undefined)?.granularity
+    const rows = granularity !== undefined
     return {
-        ...first.body,
+        chart: rows,
+        chartType: rows ? (aggregate ? 'timeseries_and_aggregate' : 'timeseries') : 'aggregate',
+        dry: true,
+        ...(rows ? { granularity } : { ignoreSeries: true }),
         parameters: {
-            ...(isRecord(first.body.parameters) ? first.body.parameters : {}),
             calculations: [...calculations.values()],
+            datasets: options.datasets ?? [],
+            filterCombination: 'and',
+            filters: [
+                {
+                    key: '$metadata.type',
+                    kind: 'filter',
+                    operation: 'eq',
+                    type: 'string',
+                    value: 'cf-worker-event',
+                },
+            ],
         },
+        queryId: 'insight',
+        timeframe: { from: Date.parse(first.query.time.from), to: Date.parse(first.query.time.to) },
+        view: 'calculations',
     }
 }
 
@@ -162,10 +224,9 @@ const metricReport = (
         throw malformed('Cloudflare Workers metrics returned malformed calculations')
     }
     const includeRows = query.include.rows
-    const aggregate: Record<string, number | null> | undefined = query.include.aggregate
-        ? {}
-        : undefined
-    if (aggregate) {
+    let aggregate: Record<string, number | null> | undefined
+    if (query.include.aggregate) {
+        aggregate = {}
         for (const metric of query.metrics) aggregate[metric] = null
     }
     const rows = new Map<string, MetricRow & { metrics: Record<string, number | null> }>()
@@ -182,73 +243,58 @@ const metricReport = (
         }
         const series = includeRows && Array.isArray(calculation?.series) ? calculation.series : []
         for (const entry of series) {
-            const item = isRecord(entry) ? entry : undefined
-            if (typeof item?.time !== 'string' || !Array.isArray(item.data)) continue
-            const datum = isRecord(item.data[0]) ? item.data[0] : undefined
+            if (!isRecord(entry) || typeof entry.time !== 'string') {
+                throw malformed('Cloudflare Workers metrics returned a malformed series')
+            }
+            const datum =
+                Array.isArray(entry.data) && isRecord(entry.data[0]) ? entry.data[0] : undefined
             sampleInterval = Math.max(sampleInterval, number(datum?.sampleInterval) ?? 1)
-            const time = utcTimestamp(item.time)
-            const row = rows.get(time) ?? { metrics: {}, time }
+            const time = utcTimestamp(entry.time)
+            let row = rows.get(time)
+            if (!row) {
+                // A bucket one series lacks is null for that Metric, not missing.
+                const metrics: Record<string, number | null> = {}
+                for (const selected of query.metrics) metrics[selected] = null
+                row = { metrics, time }
+                rows.set(time, row)
+            }
             row.metrics[metric] = number(datum?.value)
-            rows.set(time, row)
         }
     }
-    const series = [...rows.values()].toSorted((left, right) =>
-        compareStrings(left.time!, right.time!),
+    const output: MetricAdapterOutput = reportMeta(
+        query,
+        telemetryQuality(response.payload, sampleInterval),
     )
-    return {
-        ...reportMeta(query, telemetryQuality(response.payload, sampleInterval).quality ?? {}),
-        ...(aggregate ? { aggregate } : {}),
+    if (aggregate) output.aggregate = aggregate
+    if (includeRows) {
         // Every bucket of the range is returned, so any order applies in memory.
-        ...(includeRows
-            ? {
-                  rows: (query.orderBy ? sortRows(series, query.orderBy) : series).slice(
-                      0,
-                      query.limit,
-                  ),
-              }
-            : {}),
+        const series = [...rows.values()]
+        const ordered = query.orderBy
+            ? sortRows(series, query.orderBy)
+            : series.toSorted((left, right) => compareStrings(left.time!, right.time!))
+        output.rows = query.limit === undefined ? ordered : ordered.slice(0, query.limit)
     }
+    return output
 }
-
-const telemetryBody = (
-    time: { from: string; to: string },
-    filters: readonly TelemetryFilter[],
-): Record<string, unknown> => ({
-    dry: true,
-    parameters: { datasets: [], filterCombination: 'and', filters },
-    queryId: 'insight',
-    timeframe: { from: Date.parse(time.from), to: Date.parse(time.to) },
-    view: 'calculations',
-})
 
 const telemetryQuery = async (
     options: CloudflareWorkersObservabilityOptions,
-    body: Record<string, unknown>,
+    requests: readonly MetricRequest[],
     signal?: AbortSignal,
 ): Promise<TelemetryResponse> => {
-    const { accountId, apiToken } = requireCredentials(options, 'Workers Observability')
-    const response = await fetchWithRetry(
+    // Requests of one batch share their account and token.
+    const { accountId, apiToken } = requests[0]!.credentials
+    const { payload, response } = await postRequest(
         options.fetch ?? globalThis.fetch,
         accountEndpoint(accountId, 'workers/observability/telemetry/query'),
         {
-            body: JSON.stringify({
-                ...body,
-                parameters: {
-                    ...(isRecord(body.parameters) ? body.parameters : {}),
-                    datasets: options.datasets ?? [],
-                },
-            }),
-            headers: {
-                accept: 'application/json',
-                authorization: `Bearer ${apiToken}`,
-                'content-type': 'application/json',
-            },
-            method: 'POST',
-            ...(signal ? { signal } : {}),
+            body: metricBody(options, requests),
+            product: 'Cloudflare Workers Observability',
+            provider: 'cloudflare',
+            signal,
+            token: apiToken,
         },
-        { provider: 'cloudflare' },
     )
-    const payload = await readJson(response, 'Cloudflare Workers Observability')
     const result = isRecord(payload) && isRecord(payload.result) ? payload.result : undefined
     if (!response.ok || !result) {
         throw apiError(payload, response.status, 'Cloudflare Workers Observability query failed')
@@ -256,19 +302,7 @@ const telemetryQuery = async (
     return { payload, result }
 }
 
-const telemetryFilter = (
-    key: string,
-    operation: string,
-    value: boolean | number | string,
-): TelemetryFilter => ({
-    key,
-    kind: 'filter',
-    operation,
-    type: typeof value === 'boolean' ? 'boolean' : typeof value === 'number' ? 'number' : 'string',
-    value,
-})
-
-const bucketMilliseconds = { day: 86_400_000, hour: 3_600_000, minute: 60_000, week: 604_800_000 }
+const bucketMilliseconds = { day: dayMs, hour: hourMs, minute: minuteMs, week: weekMs }
 
 const telemetryGranularity = (query: NormalizedMetricQuery): number => {
     if (query.grain === undefined) {
@@ -278,21 +312,24 @@ const telemetryGranularity = (query: NormalizedMetricQuery): number => {
         throw unsupported(`Cloudflare Workers metrics do not support ${query.grain} buckets`)
     }
     const duration = Date.parse(query.time.to) - Date.parse(query.time.from)
-    return Math.max(1, Math.ceil(duration / bucketMilliseconds[query.grain]))
+    const buckets = Math.max(1, Math.ceil(duration / bucketMilliseconds[query.grain]))
+    if (buckets > maximumBuckets) {
+        throw unsupported(
+            `Cloudflare Workers metrics return at most ${maximumBuckets} buckets; use a coarser grain or a shorter range`,
+        )
+    }
+    return buckets
 }
 
-const telemetryQuality = (payload: unknown, resultInterval = 1): { quality?: QueryQuality } => {
+const telemetryQuality = (payload: unknown, resultInterval: number): QueryQuality => {
     const result = isRecord(payload) && isRecord(payload.result) ? payload.result : undefined
     const statistics = isRecord(result?.statistics) ? result.statistics : undefined
-    const run = isRecord(result?.run) ? result.run : undefined
+    const status = isRecord(result?.run) ? result.run.status : undefined
     const interval = Math.max(number(statistics?.abr_level) ?? 1, resultInterval)
-    const status = run?.status
     const warnings = graphqlErrors(payload).map((error) => partialError('telemetry', error))
-    const quality: QueryQuality = withSampling(interval, {
-        ...(warnings.length > 0 || (status !== undefined && status !== 'COMPLETED')
-            ? { partial: true }
-            : {}),
-        ...(warnings.length > 0 ? { warnings } : {}),
-    })
-    return Object.keys(quality).length > 0 ? { quality } : {}
+    const partial = warnings.length > 0 || (status !== undefined && status !== 'COMPLETED')
+    const quality: QueryQuality = {}
+    if (partial) quality.partial = true
+    if (warnings.length > 0) quality.warnings = warnings
+    return withSampling(interval, quality)
 }

@@ -13,150 +13,93 @@ import {
 } from 'nuxt/kit'
 import type { Nuxt, NuxtModule } from 'nuxt/schema'
 
-import { invalidConfiguration, missingConfiguration } from '../../core/errors.ts'
-import type { NuxtInsightHistoryOptions, NuxtInsightModuleOptions } from './types.ts'
+import { missingConfiguration } from '../../core/errors.ts'
+import { configureNitro, historyOptions, syncTask, type History } from './nitro.ts'
+import type { NuxtInsightModuleOptions } from './types.ts'
 
 const relayRoute = '/api/_insight/events'
 const describeRoute = '/api/_insight/describe'
-const syncTask = 'insight:history:sync'
 
-interface History {
-    adapters?: readonly string[]
-    days: number
-    grains?: readonly string[]
-    scopes?: readonly string[]
-    sync: false | { cron?: string }
-}
+const module: NuxtModule<NuxtInsightModuleOptions> =
+    /*#__PURE__*/ defineNuxtModule<NuxtInsightModuleOptions>({
+        defaults: { browser: true, history: false },
+        meta: {
+            compatibility: { nuxt: '>=4.7.0' },
+            configKey: 'insight',
+            name: 'insight-ts',
+        },
+        async setup(options, nuxt) {
+            const configPath = await findPath(join(nuxt.options.serverDir, 'insight.config'))
+            if (!configPath)
+                throw missingConfiguration('insight-ts/nuxt requires server/insight.config.ts')
+            const history = options.history ? historyOptions(options.history) : undefined
+            const dev = nuxt.options.dev
+            const nitro3 = () => getNitroVersion(nuxt) === 3
 
-const module: NuxtModule<NuxtInsightModuleOptions> = defineNuxtModule<NuxtInsightModuleOptions>({
-    defaults: { browser: true, history: false },
-    meta: {
-        compatibility: { nuxt: '>=4.7.0' },
-        configKey: 'insight',
-        name: 'insight-ts',
-    },
-    async setup(options, nuxt) {
-        const configPath = await findPath(join(nuxt.options.serverDir, 'insight.config'))
-        if (!configPath)
-            throw missingConfiguration('insight-ts/nuxt requires server/insight.config.ts')
-        const history = options.history ? historyOptions(options.history) : undefined
-        const dev = nuxt.options.dev
-        const nitro3 = () => getNitroVersion(nuxt) === 3
-
-        addServerTemplate({
-            filename: '#insight/server',
-            getContents: () => serverTemplate(configPath, history, dev, nitro3()),
-        })
-        addServerImports([{ from: '#insight/server', name: 'useInsight' }])
-        addTypeTemplate(
-            {
-                filename: 'types/insight-server.d.ts',
-                getContents: () =>
-                    serverTypes(typePath(nuxt, 'types/insight-server.d.ts', configPath), history),
-            },
-            { nitro: true, nuxt: true },
-        )
-
-        if (dev) {
-            const describe = addTemplate({
-                filename: 'insight/describe.mjs',
-                getContents: () => describeTemplate,
-                write: true,
+            addServerTemplate({
+                filename: '#insight/server',
+                getContents: () => serverTemplate(configPath, history, dev, nitro3()),
             })
-            addServerHandler({ handler: describe.dst, method: 'get', route: describeRoute })
-        }
+            addServerImports([{ from: '#insight/server', name: 'useInsight' }])
+            // Server code only: the client tsconfig never sees `#insight/server`.
+            addTypeTemplate(
+                {
+                    filename: 'types/insight-server.d.ts',
+                    getContents: () =>
+                        serverTypes(
+                            typePath(nuxt, 'types/insight-server.d.ts', configPath),
+                            history,
+                        ),
+                },
+                { nitro: true },
+            )
 
-        if (options.browser !== false) {
-            const relay = addTemplate({
-                filename: 'insight/relay.mjs',
-                getContents: () => relayTemplate,
-                write: true,
-            })
-            addServerHandler({ handler: relay.dst, route: relayRoute })
-            const browser = addTemplate({
-                filename: 'insight/browser.mjs',
-                getContents: () => browserTemplate,
-                write: true,
-            })
-            addTemplate({
-                filename: 'insight/browser.d.mts',
-                getContents: () =>
-                    browserTypes(typePath(nuxt, 'insight/browser.d.mts', configPath)),
-                write: true,
-            })
-            addImports({ from: browser.dst, name: 'useInsightBrowser' })
-        }
+            if (dev) {
+                const describe = addTemplate({
+                    filename: 'insight/describe.mjs',
+                    getContents: () => describeTemplate,
+                    write: true,
+                })
+                addServerHandler({ handler: describe.dst, method: 'get', route: describeRoute })
+            }
 
-        if (!history) return
-        const task = history.sync
-            ? addTemplate({
-                  filename: 'insight/history-sync.mjs',
-                  getContents: () => syncTemplate(history, nitro3()),
-                  write: true,
-              }).dst
-            : undefined
-        nuxt.hook('nitro:config', (config) => {
-            // The hook receives the Nitro 2 or Nitro 3 config; only shared fields are used.
-            configureNitro(config, dev, history, task)
-        })
-    },
-})
+            if (options.browser !== false) {
+                const relay = addTemplate({
+                    filename: 'insight/relay.mjs',
+                    getContents: () => relayTemplate,
+                    write: true,
+                })
+                addServerHandler({ handler: relay.dst, method: 'post', route: relayRoute })
+                const browser = addTemplate({
+                    filename: 'insight/browser.mjs',
+                    getContents: () => browserTemplate,
+                    write: true,
+                })
+                addTemplate({
+                    filename: 'insight/browser.d.mts',
+                    getContents: () =>
+                        browserTypes(typePath(nuxt, 'insight/browser.d.mts', configPath)),
+                    write: true,
+                })
+                addImports({ from: browser.dst, name: 'useInsightBrowser' })
+            }
+
+            if (!history) return
+            const task = history.sync
+                ? addTemplate({
+                      filename: 'insight/history-sync.mjs',
+                      getContents: () => syncTemplate(history, nitro3()),
+                      write: true,
+                  }).dst
+                : undefined
+            nuxt.hook('nitro:config', (config) => {
+                // The hook receives the Nitro 2 or Nitro 3 config; only shared fields are used.
+                configureNitro(config, { dev, history, nitro3: nitro3(), task })
+            })
+        },
+    })
 
 export default module
-
-interface NitroConfig {
-    devStorage?: Record<string, unknown>
-    experimental?: Record<string, unknown>
-    kv?: Record<string, unknown>
-    scheduledTasks?: Record<string, string | string[]>
-    storage?: Record<string, unknown>
-    tasks?: Record<string, { description?: string; handler: string }>
-}
-
-const historyOptions = (options: NuxtInsightHistoryOptions): History => {
-    const days = (options.sync === false ? undefined : options.sync?.days) ?? 7
-    if (!Number.isSafeInteger(days) || days <= 0) {
-        throw invalidConfiguration('insight.history.sync.days must be a positive integer')
-    }
-    return {
-        ...(options.adapters ? { adapters: options.adapters } : {}),
-        days,
-        ...(options.grains ? { grains: options.grains } : {}),
-        ...(options.scopes ? { scopes: options.scopes } : {}),
-        sync:
-            options.sync === false ? false : options.sync?.cron ? { cron: options.sync.cron } : {},
-    }
-}
-
-const configureNitro = (
-    config: NitroConfig,
-    dev: boolean,
-    history: History,
-    task: string | undefined,
-): void => {
-    const mounts = dev
-        ? [config.kv, config.storage, config.devStorage]
-        : [config.kv, config.storage]
-    if (!mounts.some((mount) => mount?.insight !== undefined)) {
-        throw missingConfiguration(
-            'Insight History requires an "insight" storage mount: nitro.storage.insight, or nitro.kv.insight with Nitro 3',
-        )
-    }
-    if (!task || !history.sync) return
-    config.experimental = { ...config.experimental, tasks: true }
-    config.tasks = {
-        ...config.tasks,
-        [syncTask]: { description: 'Capture missing Insight History', handler: task },
-    }
-    const cron = history.sync.cron
-    if (cron) {
-        const scheduled = config.scheduledTasks?.[cron] ?? []
-        config.scheduledTasks = {
-            ...config.scheduledTasks,
-            [cron]: [...(Array.isArray(scheduled) ? scheduled : [scheduled]), syncTask],
-        }
-    }
-}
 
 /** A module path from a generated file to the config, without its extension. */
 const typePath = (nuxt: Nuxt, filename: string, configPath: string): string => {
@@ -177,7 +120,8 @@ const historyPluginOptions = (history: History): string =>
         .join(', ')
 
 /**
- * The dev server prints each distinct quality warning once, with its fix and documentation link.
+ * The dev server prints each warning code once per adapter, with its fix and documentation link.
+ * Messages vary with their ranges, so they are not part of the key, and the set is bounded.
  */
 const devWarningsPlugin = `const reported = new Set()
 const devWarnings = {
@@ -185,8 +129,8 @@ const devWarnings = {
   setup: () => ({
     hooks: {
       onWarning({ adapter, warning }) {
-        const key = adapter + '\\n' + warning.code + '\\n' + warning.message
-        if (reported.has(key)) return
+        const key = adapter + '\\n' + warning.code
+        if (reported.has(key) || reported.size >= 200) return
         reported.add(key)
         console.warn(formatDiagnostic(warningDiagnostic(warning)))
       },
@@ -214,7 +158,8 @@ const serverTemplate = (
         ...(dev
             ? ["import { formatDiagnostic, warningDiagnostic } from 'insight-ts/diagnostics'"]
             : []),
-        `import config from ${JSON.stringify(configPath)}`,
+        // Windows paths are written with forward slashes, as bundlers resolve them.
+        `import config from ${JSON.stringify(configPath.replaceAll('\\', '/'))}`,
     ]
     const plugins = [
         '...(options.plugins ?? [])',
@@ -248,33 +193,50 @@ import { useInsight } from '#insight/server'
 export default defineHandler(() => useInsight().describe())
 `
 
+/**
+ * Without `eventsPlugin` the relay answers 404 and logs the fix once on the server; the response
+ * says nothing about the server's files or configuration.
+ */
 const relayTemplate = `import { defineHandler } from 'nuxt/server'
-import { insightDiagnostics } from 'insight-ts/diagnostics'
 import { relayEvents } from 'insight-ts/events'
 import { useInsight } from '#insight/server'
 
+let reported = false
+
 export default defineHandler((event) => {
   const events = useInsight().events
-  if (!events) {
-    throw insightDiagnostics.INSIGHT_C1001({
-      message: 'The browser event relay requires eventsPlugin in server/insight.config.ts; set insight.browser: false to remove the relay',
-    })
+  if (events) return relayEvents(event.req, events)
+  if (!reported) {
+    reported = true
+    console.error('[insight-ts] INSIGHT_C1001: The browser event relay requires eventsPlugin in server/insight.config.ts; set insight.browser: false to remove the relay. https://insight.liria.me/errors#insight_c1001')
   }
-  return relayEvents(event.req, events)
+  return new Response(null, { status: 404 })
 })
 `
 
 const browserTemplate = `import { createBrowserInsight } from 'insight-ts/browser'
 import { useRuntimeConfig } from '#imports'
 
-const server = { flush: () => Promise.resolve(), track() {} }
+const server = { dispose() {}, flush: () => Promise.resolve(), track() {} }
 let client
 
 export function useInsightBrowser() {
   if (import.meta.server) return server
-  client ??= createBrowserInsight({
-    endpoint: useRuntimeConfig().app.baseURL.replace(/\\/$/, '') + ${JSON.stringify(relayRoute)},
-  })
+  if (!client) {
+    let baseURL = '/'
+    try {
+      // Outside a Nuxt context, such as in a DOM event listener, the runtime config is unavailable.
+      baseURL = useRuntimeConfig()?.app?.baseURL || '/'
+    } catch {}
+    const inner = createBrowserInsight({ endpoint: baseURL.replace(/\\/$/, '') + ${JSON.stringify(relayRoute)} })
+    client = {
+      ...inner,
+      dispose() {
+        inner.dispose()
+        if (client) client = undefined
+      },
+    }
+  }
   return client
 }
 `
@@ -309,6 +271,7 @@ import { useInsight } from '#insight/server'
 export default defineTask({
   meta: { description: 'Capture missing Insight History', name: ${JSON.stringify(syncTask)} },
   async run({ payload }) {
+    // A scheduled task covers the days before the real time it runs at.
     const to = Date.now()
     const range = payload?.range ?? { from: new Date(to - ${history.days} * 86400000).toISOString(), to: new Date(to).toISOString() }
     const result = await useInsight().history.sync({

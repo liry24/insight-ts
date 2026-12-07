@@ -1,4 +1,4 @@
-/* oxlint-disable no-await-in-loop -- fixtures build sequentially to keep peak memory bounded */
+/* oxlint-disable no-await-in-loop -- a small worker pool bounds how many fixtures build at once */
 
 import { existsSync } from 'node:fs'
 import { cp, mkdir, mkdtemp, rm } from 'node:fs/promises'
@@ -22,6 +22,8 @@ interface BundleReport {
     version: 1
 }
 
+/** How many Vite builds run at once; each holds its module graph in memory. */
+const bundleConcurrency = 4
 const cliArguments = process.argv.slice(2)
 const output = option('--output')
 
@@ -59,46 +61,45 @@ async function measure(packageRoot: string): Promise<BundleReport> {
             'core',
             'browser',
             'diagnostics',
+            'diagnostics-warning',
             'events',
             'metrics',
             'history',
             'cloudflare',
+            'cloudflare-events',
             'google-search-console',
             'opentelemetry',
         ].filter((name) => existsSync(join(consumer, 'fixtures', `${name}.ts`)))
         const checkInvariants = !cliArguments.includes('--no-invariants')
-        const results: BundleMeasurement[] = []
-        const modules = new Map<string, readonly string[]>()
-        for (const name of entries) {
-            const built = await build({
-                build: {
-                    rollupOptions: { input: join(consumer, 'fixtures', `${name}.ts`) },
-                    target: 'es2022',
-                    write: false,
-                },
-                configFile: false,
-                logLevel: 'error',
-                root: consumer,
-            })
-            if (!Array.isArray(built) && 'close' in built) {
-                throw new Error('Vite unexpectedly started in watch mode')
-            }
-            const outputs = (Array.isArray(built) ? built : [built]).flatMap(
-                (result) => result.output,
-            )
-            results.push(
-                size(
-                    name,
-                    outputs.flatMap((file) => ('code' in file ? [Buffer.from(file.code)] : [])),
-                ),
-            )
-            modules.set(
-                name,
-                outputs.flatMap((file) => ('modules' in file ? Object.keys(file.modules) : [])),
-            )
-        }
+        const nuxt = join(consumer, 'fixtures', 'nuxt')
+        // The Nuxt build runs in its own process beside the Vite builds; both settle before the
+        // temporary directory is removed.
+        const [bundles, nuxtBuild] = await Promise.allSettled([
+            mapLimit(entries, bundleConcurrency, (name) => bundle(consumer, name)),
+            run([process.execPath, 'x', 'nuxt', 'build'], nuxt, {
+                ...env,
+                NITRO_PRESET: 'node_server',
+            }),
+        ])
+        if (bundles.status === 'rejected') throw bundles.reason
+        if (nuxtBuild.status === 'rejected') throw nuxtBuild.reason
+        const built = bundles.value
+        const results: BundleMeasurement[] = built.map(({ measurement }) => measurement)
+        const modules = new Map(built.map(({ graph }, index) => [entries[index]!, graph]))
+        const codes = new Map(built.map(({ code }, index) => [entries[index]!, code]))
 
         if (checkInvariants) {
+            assertExcludes(
+                modules,
+                ['diagnostics-warning'],
+                ['/dist/index.js', '/dist/adapter-', '/dist/events.js', '/dist/history.js'],
+            )
+            // One file holds every Cloudflare Provider, so its readers are found by their requests.
+            assertCodeExcludes(
+                codes,
+                ['cloudflare-events'],
+                ['rumPageloadEventsAdaptiveGroups', 'analytics_engine/sql', 'telemetry/query'],
+            )
             const frameworks = ['/node_modules/nuxt/', '/node_modules/@opentelemetry/']
             assertExcludes(
                 modules,
@@ -135,11 +136,6 @@ async function measure(packageRoot: string): Promise<BundleReport> {
             assertExcludes(modules, ['events'], ['/dist/history.js', '/dist/metrics.js'])
         }
 
-        const nuxt = join(consumer, 'fixtures', 'nuxt')
-        await run([process.execPath, 'x', 'nuxt', 'build'], nuxt, {
-            ...env,
-            NITRO_PRESET: 'node_server',
-        })
         const client = await readText([join(nuxt, '.output', 'public')])
         const server = await readText([join(nuxt, '.output', 'server')])
         if (checkInvariants) {
@@ -166,6 +162,8 @@ async function measure(packageRoot: string): Promise<BundleReport> {
             invariants: [
                 'Non-integration entries exclude Nuxt and OpenTelemetry',
                 'Core excludes the Metrics entry, events, History, and Providers',
+                'warningDiagnostic alone excludes Core, Metric adapters, events, and History',
+                'cloudflareAnalyticsEngineEvents alone excludes every Cloudflare reader',
                 'Browser excludes server Core, events, History, Metric contracts, and every dependency',
                 'Events excludes History, Metric contracts, and Providers',
                 'Nuxt client bundle excludes server Core, History, and server config',
@@ -176,6 +174,69 @@ async function measure(packageRoot: string): Promise<BundleReport> {
         }
     } finally {
         await rm(root, { force: true, recursive: true })
+    }
+}
+
+async function bundle(
+    consumer: string,
+    name: string,
+): Promise<{ code: string; graph: readonly string[]; measurement: BundleMeasurement }> {
+    const built = await build({
+        build: {
+            rollupOptions: { input: join(consumer, 'fixtures', `${name}.ts`) },
+            target: 'es2022',
+            write: false,
+        },
+        configFile: false,
+        logLevel: 'error',
+        root: consumer,
+    })
+    if (!Array.isArray(built) && 'close' in built) {
+        throw new Error('Vite unexpectedly started in watch mode')
+    }
+    const outputs = (Array.isArray(built) ? built : [built]).flatMap((result) => result.output)
+    const code = outputs.flatMap((file) => ('code' in file ? [file.code] : []))
+    return {
+        code: code.join('\n'),
+        graph: outputs.flatMap((file) => ('modules' in file ? Object.keys(file.modules) : [])),
+        measurement: size(
+            name,
+            code.map((text) => Buffer.from(text)),
+        ),
+    }
+}
+
+/** Map with at most `limit` calls in flight, keeping the input order. */
+async function mapLimit<T, R>(
+    items: readonly T[],
+    limit: number,
+    map: (item: T) => Promise<R>,
+): Promise<R[]> {
+    const results: R[] = []
+    let next = 0
+    const worker = async () => {
+        while (next < items.length) {
+            const index = next
+            next += 1
+            results[index] = await map(items[index]!)
+        }
+    }
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+    return results
+}
+
+function assertCodeExcludes(
+    codes: ReadonlyMap<string, string>,
+    entries: readonly string[],
+    forbidden: readonly string[],
+): void {
+    for (const entry of entries) {
+        const code = codes.get(entry) ?? ''
+        for (const marker of forbidden) {
+            if (code.includes(marker)) {
+                throw new Error(`${entry} consumer includes ${marker}; it did not tree-shake`)
+            }
+        }
     }
 }
 
@@ -207,7 +268,9 @@ function assertExcludes(
     forbidden: readonly string[],
 ): void {
     for (const entry of entries) {
-        const graph = normalize(modules.get(entry) ?? [])
+        const entryModules = modules.get(entry)
+        if (!entryModules) throw new Error(`Missing bundle measurement for entry "${entry}"`)
+        const graph = normalize(entryModules)
         for (const dependency of forbidden) {
             if (graph.includes(dependency)) {
                 throw new Error(`${entry} consumer includes forbidden dependency ${dependency}`)

@@ -4,8 +4,9 @@ Code that exists solely for an upstream bug, gap, or transition; delete each ent
 
 ## Nitro 2 import switch
 
-- **Files:** `packages/insight-ts/src/integrations/nuxt/module.ts` (`serverTemplate`, `syncTemplate`,
-  `configureNitro`), `packages/insight-ts/scripts/test-consumers.ts` (`nuxt-nitro2`).
+- **Files:** `packages/insight-ts/src/integrations/nuxt/module.ts` (`serverTemplate`, `syncTemplate`),
+  `packages/insight-ts/src/integrations/nuxt/nitro.ts` (`configureNitro`),
+  `packages/insight-ts/scripts/test-consumers.ts` (`nuxt-nitro2`).
 - **Reason:** Nuxt 4.7 builds with Nitro 2 (`nitropack`) by default and treats Nitro 3 as
   experimental. `nuxt/server` covers handlers and runtime config but not storage or tasks, which
   come from `nitropack/runtime` on Nitro 2 and from `nitro/kv` and `nitro/task` on Nitro 3. Nitro 2
@@ -24,7 +25,7 @@ Code that exists solely for an upstream bug, gap, or transition; delete each ent
 
 ## Nitro configuration typing in the module hook
 
-- **Files:** `packages/insight-ts/src/integrations/nuxt/module.ts` (`NitroConfig`).
+- **Files:** `packages/insight-ts/src/integrations/nuxt/nitro.ts` (`NitroConfig`).
 - **Reason:** The `nitro:config` hook is typed for the Nitro 2 builder, while the module must also
   write the Nitro 3 `kv` mount. A local interface describes only the fields both versions share.
 - **Remove when:** Nuxt types the hook for the active builder.
