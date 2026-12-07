@@ -135,10 +135,10 @@ type SelectedKeys<T> = T extends object
     : never
 
 /** The keys of a `{ key: true }` map that are always selected: required and never `undefined`. */
-type CertainKeys<T> = T extends object
+type CertainKeys<T, TKeys extends keyof T = keyof T> = [T] extends [object]
     ? {
-          [K in keyof T]-?: {} extends Pick<T, K> ? never : undefined extends T[K] ? never : K
-      }[keyof T] &
+          [K in TKeys]-?: {} extends Pick<T, K> ? never : undefined extends T[K] ? never : K
+      }[TKeys] &
           string
     : never
 
@@ -245,18 +245,31 @@ export type InferQueryInput<TQuery> = TQuery extends {
     ? TInput
     : never
 
-/** Whether the query sets `time.grain`; `grain: undefined` sets none, as at runtime. */
-type HasGrain<TQuery> = TQuery extends { readonly time: { readonly grain: infer TGrain } }
-    ? [NonNullable<TGrain>] extends [never]
+/** Whether the query may set `time.grain`; `grain: undefined` sets none, as at runtime. */
+type GrainOf<TQuery> = TQuery extends { readonly time: infer TTime }
+    ? 'grain' extends keyof TTime
+        ? TTime['grain']
+        : never
+    : never
+type HasGrain<TQuery> = [Exclude<GrainOf<TQuery>, undefined>] extends [never] ? false : true
+type CertainGrain<TQuery> = [TQuery] extends [{ readonly time: { readonly grain: infer TGrain } }]
+    ? [undefined] extends [TGrain]
         ? false
-        : true
+        : [TGrain] extends [never]
+          ? false
+          : true
     : false
-type HasCompare<TQuery> = TQuery extends { readonly compare: infer TCompare }
-    ? [NonNullable<TCompare>] extends [never]
+type CompareOf<TQuery> = 'compare' extends keyof TQuery ? TQuery['compare'] : never
+type HasCompare<TQuery> = [Exclude<CompareOf<TQuery>, undefined>] extends [never] ? false : true
+type CertainCompare<TQuery> = [TQuery] extends [{ readonly compare: infer TCompare }]
+    ? [undefined] extends [TCompare]
         ? false
-        : true
+        : [TCompare] extends [never]
+          ? false
+          : true
     : false
 type HasGroups<TQuery> = [KeysOf<TQuery, 'groupBy'>] extends [never] ? false : true
+type CertainGroups<TQuery> = [CertainKeysOf<TQuery, 'groupBy'>] extends [never] ? false : true
 
 /** The adapter that serves every selected Metric, or `never` when none does. */
 type OwnerOf<TAdapters, TMetric extends string> = [TMetric] extends [never]
@@ -293,7 +306,9 @@ type RangeCheck<TRange> = TRange extends { readonly from: infer TFrom; readonly 
 
 /** What the query's own values add to its adapter's query type. */
 type ValueChecks<TQuery> = {
-    readonly [K in Extract<keyof TQuery, 'compare' | 'time'>]: RangeCheck<TQuery[K]>
+    readonly [K in Extract<keyof TQuery, 'compare' | 'time'>]?: RangeCheck<
+        Exclude<TQuery[K], undefined>
+    >
 } & (TQuery extends { readonly fillMissing: 0 | null }
     ? HasGrain<TQuery> extends false
         ? { readonly fillMissing: QueryTypeError<'INSIGHT_Q2006: fillMissing requires time.grain'> }
@@ -343,18 +358,18 @@ export type CheckedQuery<TAdapters, TQuery> = [
     : AdapterQuery<OwnerOf<TAdapters, KeysOf<TQuery, 'select'>>, TQuery>
 
 /** The default parts: `aggregate`, plus `rows` with `groupBy` keys `TGroups` or a grain. */
-type DefaultParts<TQuery, TGroups> =
+type DefaultParts<TGroups, TGrain extends boolean> =
     | 'aggregate'
-    | ([TGroups] extends [never] ? (HasGrain<TQuery> extends true ? 'rows' : never) : 'rows')
+    | ([TGroups] extends [never] ? (TGrain extends true ? 'rows' : never) : 'rows')
 
 /** The result parts a query may return. */
 type IncludedParts<TQuery> = [KeysOf<TQuery, 'include'>] extends [never]
-    ? DefaultParts<TQuery, KeysOf<TQuery, 'groupBy'>>
+    ? DefaultParts<KeysOf<TQuery, 'groupBy'>, HasGrain<TQuery>>
     : KeysOf<TQuery, 'include'>
 
 /** The result parts a query always returns. */
 type CertainParts<TQuery> = [KeysOf<TQuery, 'include'>] extends [never]
-    ? DefaultParts<TQuery, CertainKeysOf<TQuery, 'groupBy'>>
+    ? DefaultParts<CertainKeysOf<TQuery, 'groupBy'>, CertainGrain<TQuery>>
     : CertainKeysOf<TQuery, 'include'>
 
 /** A result part: required when certain, optional when the query may omit it. */
@@ -396,17 +411,26 @@ type DimensionValuesOf<TDimensions, TQuery> = {
 type RowOf<TAdapter, TQuery> = Prettify<
     {
         readonly metrics: Prettify<MetricValuesOf<MetricsOf<TAdapter>, TQuery>>
-    } & (HasGroups<TQuery> extends true
+    } & (CertainGroups<TQuery> extends true
         ? {
               readonly dimensions: Prettify<DimensionValuesOf<DimensionsOf<TAdapter>, TQuery>>
           }
-        : {}) &
-        (HasGrain<TQuery> extends true
+        : HasGroups<TQuery> extends true
+          ? {
+                readonly dimensions?: Prettify<DimensionValuesOf<DimensionsOf<TAdapter>, TQuery>>
+            }
+          : {}) &
+        (CertainGrain<TQuery> extends true
             ? {
                   /** The bucket start as a UTC RFC 3339 timestamp. */
                   readonly time: string
               }
-            : {})
+            : HasGrain<TQuery> extends true
+              ? {
+                    /** The bucket start as a UTC RFC 3339 timestamp. */
+                    readonly time?: string
+                }
+              : {})
 >
 
 /** The comparison period's aggregate and its change. `rate` is `delta / previous`. */
@@ -430,7 +454,11 @@ type ResultOfAdapter<
 > = Prettify<
     Part<'aggregate', TQuery, { readonly aggregate: TValues }> &
         Part<'rows', TQuery, { readonly rows: readonly RowOf<TAdapter, TQuery>[] }> &
-        (HasCompare<TQuery> extends true ? { readonly comparison: Comparison<TValues> } : {}) & {
+        (CertainCompare<TQuery> extends true
+            ? { readonly comparison: Comparison<TValues> }
+            : HasCompare<TQuery> extends true
+              ? { readonly comparison?: Comparison<TValues> }
+              : {}) & {
             readonly meta: QueryMeta
         }
 >
