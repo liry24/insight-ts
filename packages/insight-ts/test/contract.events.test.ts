@@ -282,4 +282,51 @@ describe('events plugin', () => {
         // @ts-expect-error events requires eventsPlugin
         expect(insight.events).toBeUndefined()
     })
+
+    it('supports thenable Standard Schema results and class-based issues', async () => {
+        class CustomIssue {
+            constructor(
+                readonly message: string,
+                readonly path: readonly { key: string }[],
+            ) {}
+        }
+        const thenableSchema = {
+            '~standard': {
+                validate: (input: unknown) => {
+                    const ok =
+                        typeof input === 'object' &&
+                        input !== null &&
+                        'ok' in input &&
+                        input.ok === true
+                    const outcome:
+                        | { readonly value: { readonly ok: boolean } }
+                        | { readonly issues: readonly CustomIssue[] } = ok
+                        ? { value: { ok: true } }
+                        : { issues: [new CustomIssue('must be ok', [{ key: 'ok' }])] }
+                    return {
+                        // oxlint-disable-next-line unicorn/no-thenable -- testing Standard Schema PromiseLike support
+                        then: Promise.resolve(outcome).then.bind(Promise.resolve(outcome)),
+                    }
+                },
+                vendor: 'custom',
+                version: 1 as const,
+            },
+        }
+        const delivered: unknown[] = []
+        const insight = createInsight({
+            plugins: [
+                eventsPlugin({
+                    destinations: [{ track: (event) => void delivered.push(event) }],
+                    events: { check: thenableSchema },
+                }),
+            ],
+            providers: [],
+        })
+        await insight.events.track('check', { ok: true })
+        expect(delivered).toHaveLength(1)
+        await expect(insight.events.track('check', { ok: false })).rejects.toMatchObject({
+            code: 'INSIGHT_E3001',
+            message: expect.stringContaining('ok: must be ok'),
+        })
+    })
 })

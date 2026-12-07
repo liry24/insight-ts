@@ -263,4 +263,14 @@ describe('otelPlugin', () => {
             activeSpy.mockRestore()
         }
     })
+
+    it('parents comparison period executions to the compare query span', async () => {
+        const { spans, tracer } = recordingTracer()
+        const insight = client(tracer, () => ({ aggregate: { spent: 5 } }))
+        await insight.query({ ...query, compare: 'previous_period' })
+        const querySpan = spans.find((span) => span.name === 'insight.query')!
+        const executionSpans = spans.filter((span) => span.name === 'insight.provider.execute')
+        expect(executionSpans).toHaveLength(2)
+        expect(executionSpans.every((span) => span.parent === querySpan)).toBe(true)
+    })
 })
