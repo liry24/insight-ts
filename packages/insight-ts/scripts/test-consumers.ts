@@ -128,7 +128,7 @@ const consumers: readonly Consumer[] = [
         name: 'core-ts6',
     },
     {
-        dependencies: ['typescript@7.0.2', '@opentelemetry/api@1.9.1'],
+        dependencies: ['typescript@7.0.2', '@opentelemetry/api@1.10.0'],
         files: { 'verify.ts': coreSource },
         forbiddenDependencies: ['nuxt'],
         name: 'core-ts7',
@@ -137,7 +137,7 @@ const consumers: readonly Consumer[] = [
     nuxtConsumer('nuxt-nitro3', 3, [
         'nuxt@4.7.1',
         '@nuxt/nitro-v3-server@4.7.1',
-        'nitro@3.0.261103-rc',
+        'nitro@3.0.261211-rc',
         'typescript@7.0.2',
     ]),
 ]

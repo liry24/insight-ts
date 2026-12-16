@@ -118,9 +118,10 @@ await insight.history.sync({ range: { from, to } })
 await insight.history.expire({ before })
 ```
 
-- **Events:** Standard Schema validation, delivery to every destination, one retry of retryable failures. `relayEvents(request, insight.events)` serves batches from `createBrowserInsight()`.
+- **Events:** Standard Schema validation, frozen events, delivery to every destination (`trackBatch` when a destination has it), one retry of retryable failures, and an `AggregateError` when several destinations fail. `relayEvents(request, insight.events, { onError })` serves batches from `createBrowserInsight()`, whose client has `track()`, `flush()`, and `dispose()`.
 - **History:** stores additive Metrics in any `getItem` / `setItem` / `removeItem` KV store. Queries read the stored prefix of the range and run the rest live; `source: 'history'` fails with `INSIGHT_H4002` instead of querying the Provider.
-- **OpenTelemetry:** `insight.query` and `insight.provider.execute` spans; `activeTraceContext` links server events to traces.
+- **OpenTelemetry:** `insight.query` and `CLIENT` `insight.provider.execute` spans, parented to the query that started them; `activeTraceContext` links server events to traces. Requires the optional peer `@opentelemetry/api`.
+- **Hooks** observe queries; an exception a hook throws goes to `reportError` and never changes the query's outcome.
 
 ## Nuxt
 
@@ -132,7 +133,7 @@ export default defineNuxtConfig({
 })
 ```
 
-`server/insight.config.ts` exports `defineInsightConfig(() => options)`. Server code calls the auto-imported `useInsight()`; app code calls `useInsightBrowser()`. With History, mount `insight` storage. On the development server, `GET /api/_insight/describe` returns `describe()`.
+`server/insight.config.ts` exports `defineInsightConfig(() => options)`. Server code calls the auto-imported `useInsight()`; app code calls `useInsightBrowser()`. With History, mount `insight` storage: `nitro.kv.insight` on Nitro 3, `nitro.storage.insight` on Nitro 2. On the development server, `GET /api/_insight/describe` returns `describe()`.
 
 ## License
 

@@ -1,5 +1,6 @@
 /* oxlint-disable vitest/expect-expect -- compile errors are asserted with @ts-expect-error */
 
+import * as v from 'valibot'
 import { describe, expectTypeOf, it } from 'vitest'
 
 import {
@@ -8,7 +9,13 @@ import {
     type InferQueryResult,
     type InsightError,
 } from '../src/core/index.ts'
+import { eventsPlugin, type EventInputs } from '../src/events/index.ts'
 import { defineMetricAdapter } from '../src/metrics/index.ts'
+import {
+    cloudflareAnalyticsEngine,
+    cloudflareWebAnalytics,
+} from '../src/providers/cloudflare/index.ts'
+import { googleSearchConsole } from '../src/providers/google-search-console/index.ts'
 
 const web = {
     adapters: {
@@ -247,8 +254,119 @@ describe('query errors', () => {
         void insight.scopes.web.query({ select: { sessions: true }, time: day })
     })
 
+    it('widens query result when options.throw is optional boolean', () => {
+        const options = undefined as { readonly throw?: boolean } | undefined
+        const pending = insight.scopes.web.query({ select: { visits: true }, time: day }, options)
+        type RunResult = Awaited<typeof pending>
+        expectTypeOf<RunResult>().toExtend<
+            | { readonly aggregate: { readonly visits: number | null } }
+            | { readonly ok: true }
+            | { readonly ok: false }
+        >()
+        expectTypeOf<{ readonly ok: false }>().not.toExtend<
+            Awaited<
+                ReturnType<
+                    typeof insight.scopes.web.query<{ select: { visits: true }; time: typeof day }>
+                >
+            >
+        >()
+    })
+
+    it('marks optional groupBy, grain, and compare parts optional in the result', () => {
+        const flag = Math.random() > 0.5
+        const pending = insight.scopes.web.query({
+            ...(flag ? { compare: 'previous_period' as const } : {}),
+            groupBy: flag ? { country: true as const } : {},
+            select: { visits: true },
+            time: { ...day, ...(flag ? { grain: 'day' as const } : {}) },
+        })
+        type Result = Awaited<typeof pending>
+        expectTypeOf<Result['comparison']>().toExtend<
+            { readonly aggregate: { readonly visits: number | null } } | undefined
+        >()
+        expectTypeOf<undefined>().toExtend<Result['comparison']>()
+        expectTypeOf<undefined>().toExtend<Result['rows']>()
+        type Row = NonNullable<Result['rows']>[number]
+        expectTypeOf<undefined>().toExtend<Row['dimensions']>()
+        expectTypeOf<undefined>().toExtend<Row['time']>()
+    })
+
     it('rejects unknown Scopes', () => {
         // @ts-expect-error Scope names are inferred from configuration
         void insight.scopes.seo
+    })
+})
+
+describe('events, plugin controllers, and provider operators', () => {
+    it('infers typed Standard Schema event inputs and unknown event errors', () => {
+        const events = {
+            search: v.strictObject({ count: v.number(), kind: v.picklist(['docs', 'api']) }),
+        }
+        const eventsClient = createInsight({
+            plugins: [eventsPlugin({ destinations: [], events })],
+            providers: [],
+        })
+        expectTypeOf<EventInputs<typeof events>['search']>().toEqualTypeOf<{
+            count: number
+            kind: 'docs' | 'api'
+        }>()
+        // @ts-expect-error unknown events are rejected by types
+        void eventsClient.events.track('unknown')
+        // @ts-expect-error event names are strings
+        void eventsClient.events.track(123)
+    })
+
+    it('attaches typed plugin controllers and enforces provider field operators', () => {
+        const storePlugin = {
+            name: 'store' as const,
+            setup: () => ({ controller: { ready: true as const } }),
+        }
+        const withPlugin = createInsight({
+            plugins: [storePlugin],
+            providers: [],
+        })
+        expectTypeOf(withPlugin.store).toEqualTypeOf<{ ready: true }>()
+
+        const webClient = createInsight({
+            providers: [cloudflareWebAnalytics({ accountId: 'a', apiToken: 't', siteTag: 's' })],
+        })
+        void webClient.query({
+            select: { visits: true },
+            time: day,
+            // @ts-expect-error Web Analytics does not advertise contains
+            where: { country: { contains: 'JP' } },
+        })
+        void webClient.query({
+            // @ts-expect-error activeUsers is not a Cloudflare native metric
+            select: { activeUsers: true },
+            time: day,
+        })
+
+        const aeClient = createInsight({
+            providers: [
+                cloudflareAnalyticsEngine({ accountId: 'a', apiToken: 't', dataset: 'events' }),
+            ],
+        })
+        void aeClient.query({
+            select: { events: true },
+            time: day,
+            // @ts-expect-error Analytics Engine advertises equality only
+            where: { name: { ne: 'deploy' } },
+        })
+
+        const gscClient = createInsight({
+            providers: [
+                googleSearchConsole({
+                    auth: { getAccessToken: () => 'tok' },
+                    property: 'sc-domain:example.com',
+                }),
+            ],
+        })
+        void gscClient.query({
+            select: { clicks: true },
+            time: day,
+            // @ts-expect-error country only exposes equality
+            where: { country: { contains: 'jpn' } },
+        })
     })
 })

@@ -26,6 +26,8 @@ describe('Nuxt module production builds', () => {
 
             expect(accepted.status).toBe(204)
             expect(rejected.status).toBe(400)
+            // The page calls useInsightBrowser() during SSR, where it returns a no-op client.
+            expect((await request('/')).status).toBe(200)
             await expect((await request('/api/state')).json()).resolves.toMatchObject({
                 delivered: [{ name: 'signup', origin: 'client', properties: { plan: 'pro' } }],
                 requests: 42,

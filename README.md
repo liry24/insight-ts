@@ -82,7 +82,7 @@ await insight.history.sync({ range: { from, to } })
 - **Events** validate properties with any [Standard Schema](https://standardschema.dev) library and deliver them to every destination. `relayEvents()` accepts batches from the dependency-free `createBrowserInsight()`.
 - **History** stores additive Metrics past Provider retention in any `getItem` / `setItem` / `removeItem` KV store and answers matching queries from storage; `source: 'history'` never touches the Provider.
 - **OpenTelemetry** traces queries and Provider executions as `insight.*` spans.
-- **Hooks** (`beforeQuery`, `afterQuery`, `onWarning`, `onError`, `beforeAdapter`, `afterAdapter`) observe every query.
+- **Hooks** (`beforeQuery`, `afterQuery`, `onWarning`, `onError`, `beforeAdapter`, `afterAdapter`) observe every query; an exception a hook throws is reported, never changing the query's outcome.
 
 ## Nuxt
 

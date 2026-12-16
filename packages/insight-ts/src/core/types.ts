@@ -1,12 +1,14 @@
 import type { InsightError } from './errors.ts'
+import type { DefaultOperator } from './operators.ts'
 import type {
     AdapterExecutionResult,
+    DimensionDefinition,
     DimensionDefinitions,
     DimensionValueType,
     Grain,
-    HistoryGrain,
+    HistoryCapability,
     MetricAdapterDefinition,
-    MetricAggregation,
+    MetricDefinition,
     MetricDefinitions,
     MetricMeta,
     MetricRow,
@@ -23,9 +25,10 @@ import type { TimeRange } from './time.ts'
 export type Prettify<T> = { [K in keyof T]: T[K] } & {}
 
 /** `T` with at least one of its optional properties present. */
-export type AtLeastOne<T> = {
-    [K in keyof T]-?: Required<Pick<T, K>> & Partial<Omit<T, K>>
-}[keyof T]
+export type AtLeastOne<T> = Partial<T> & { [K in keyof T]-?: Required<Pick<T, K>> }[keyof T]
+
+/** A non-empty array. */
+type NonEmpty<T> = readonly [T, ...T[]]
 
 /** The Metrics a query selects, as `{ metric: true }`. JSDoc on the Metric definition carries over. */
 export type SelectMap<TMetrics extends MetricDefinitions> = AtLeastOne<{
@@ -43,8 +46,8 @@ export type IncludeOptions = AtLeastOne<{
     readonly rows?: true
 }>
 
-/** The offset an RFC 3339 timestamp must end with: `Z` or `±hh:mm`. */
-export type Rfc3339Offset = 'Z' | `+${number}:${number}` | `-${number}:${number}`
+/** The offset an RFC 3339 timestamp must end with: `Z` (or `z`) or `±hh:mm`. */
+export type Rfc3339Offset = 'Z' | 'z' | `+${number}:${number}` | `-${number}:${number}`
 
 /** An RFC 3339 timestamp with an explicit offset, such as `2026-08-01T00:00:00Z`. */
 export type Rfc3339Timestamp =
@@ -88,16 +91,6 @@ type DimensionTypeOf<TDefinition> = TDefinition extends DimensionValueType
       ? TType
       : never
 
-type DefaultOperator<TType> =
-    | 'eq'
-    | 'ne'
-    | 'in'
-    | 'notIn'
-    | 'isNull'
-    | 'isNotNull'
-    | (TType extends 'string' ? 'contains' | 'notContains' | 'matches' : never)
-    | (TType extends 'number' | 'date' | 'datetime' ? 'gt' | 'gte' | 'lt' | 'lte' : never)
-
 type OperatorOf<TDefinition> = TDefinition extends {
     readonly operators: readonly (infer TOperator extends WhereOperator)[]
 }
@@ -105,27 +98,27 @@ type OperatorOf<TDefinition> = TDefinition extends {
     : DefaultOperator<DimensionTypeOf<TDefinition>>
 
 type OperatorValue<TOperator extends WhereOperator, TValue> = TOperator extends 'in' | 'notIn'
-    ? readonly TValue[]
+    ? NonEmpty<TValue>
     : TOperator extends 'isNull' | 'isNotNull'
       ? true
       : TValue
 
 type FieldCondition<TDefinition> =
     | ('eq' extends OperatorOf<TDefinition> ? ValueOfType<DimensionTypeOf<TDefinition>> : never)
-    | {
+    | AtLeastOne<{
           readonly [TOperator in OperatorOf<TDefinition>]?: OperatorValue<
               TOperator,
               ValueOfType<DimensionTypeOf<TDefinition>>
           >
-      }
+      }>
 
 /** Filters on dimensions. A bare value means `eq`; `AND`, `OR`, and `NOT` combine filters. */
 export type Where<TDimensions extends DimensionDefinitions> = {
     readonly [TField in keyof TDimensions]?: FieldCondition<TDimensions[TField]>
 } & {
-    readonly AND?: readonly Where<TDimensions>[]
+    readonly AND?: NonEmpty<Where<TDimensions>>
     readonly NOT?: Where<TDimensions>
-    readonly OR?: readonly Where<TDimensions>[]
+    readonly OR?: NonEmpty<Where<TDimensions>>
 }
 
 /** The value type of one dimension in result rows. */
@@ -133,7 +126,35 @@ export type DimensionValueOf<TDefinition> =
     | ValueOfType<DimensionTypeOf<TDefinition>>
     | (TDefinition extends { readonly nullable: true } ? null : never)
 
-type SelectedKeys<T> = Extract<keyof T, string>
+/**
+ * The keys of a `{ key: true }` map that may be selected. A key whose value is only `undefined`
+ * selects nothing, as at runtime.
+ */
+type SelectedKeys<T> = T extends object
+    ? { [K in keyof T]-?: [Exclude<T[K], undefined>] extends [never] ? never : K }[keyof T] & string
+    : never
+
+/** The keys of a `{ key: true }` map that are always selected: required and never `undefined`. */
+type CertainKeys<T, TKeys extends keyof T = keyof T> = [T] extends [object]
+    ? {
+          [K in TKeys]-?: {} extends Pick<T, K> ? never : undefined extends T[K] ? never : K
+      }[TKeys] &
+          string
+    : never
+
+/** `SelectedKeys` of the map at `TQuery[TField]`. */
+type KeysOf<TQuery, TField extends string> = TQuery extends {
+    readonly [P in TField]: infer TMap
+}
+    ? SelectedKeys<TMap>
+    : never
+
+/** `CertainKeys` of the map at `TQuery[TField]`. */
+type CertainKeysOf<TQuery, TField extends string> = TQuery extends {
+    readonly [P in TField]: infer TMap
+}
+    ? CertainKeys<TMap>
+    : never
 
 /**
  * A query against one adapter. A Scope accepts the union of its adapters' queries. The keys of
@@ -159,9 +180,9 @@ export type SingleAdapterQuery<
     /** The most rows to return. */
     readonly limit?: number
     /** Row order, by selected Metrics and `groupBy` dimensions. */
-    readonly orderBy?: Partial<
-        Record<SelectedKeys<TSelect> | SelectedKeys<TGroupBy>, 'asc' | 'desc'>
-    >
+    readonly orderBy?: AtLeastOne<{
+        readonly [K in SelectedKeys<TSelect> | SelectedKeys<TGroupBy>]?: 'asc' | 'desc'
+    }>
     /** The Metrics to return, as `{ metric: true }`. One adapter must serve all of them. */
     readonly select: SelectMap<TMetrics>
     /** Where results come from. Defaults to `auto`: History when it can answer, else the Provider. */
@@ -224,24 +245,40 @@ export type InferQueryInput<TQuery> = TQuery extends {
     ? TInput
     : never
 
-type SelectKeys<TQuery> = TQuery extends { readonly select: infer TSelect }
-    ? SelectedKeys<TSelect>
-    : never
-type GroupKeys<TQuery> = TQuery extends { readonly groupBy: infer TGroupBy }
-    ? SelectedKeys<TGroupBy>
-    : never
-type IncludeKeys<TQuery> = TQuery extends { readonly include: infer TInclude }
-    ? SelectedKeys<TInclude>
-    : never
-type HasGrain<TQuery> = TQuery extends { readonly time: { readonly grain: Grain } } ? true : false
-type HasGroups<TQuery> = [GroupKeys<TQuery>] extends [never] ? false : true
-
-/** The adapter that serves every selected Metric, or `never` when none does. */
-type OwnerOf<TAdapters, TMetric extends string> = TAdapters extends unknown
-    ? [TMetric] extends [keyof MetricsOf<TAdapters>]
-        ? TAdapters
+/** Whether the query may set `time.grain`; `grain: undefined` sets none, as at runtime. */
+type GrainOf<TQuery> = TQuery extends { readonly time: infer TTime }
+    ? 'grain' extends keyof TTime
+        ? TTime['grain']
         : never
     : never
+type HasGrain<TQuery> = [Exclude<GrainOf<TQuery>, undefined>] extends [never] ? false : true
+type CertainGrain<TQuery> = [TQuery] extends [{ readonly time: { readonly grain: infer TGrain } }]
+    ? [undefined] extends [TGrain]
+        ? false
+        : [TGrain] extends [never]
+          ? false
+          : true
+    : false
+type CompareOf<TQuery> = 'compare' extends keyof TQuery ? TQuery['compare'] : never
+type HasCompare<TQuery> = [Exclude<CompareOf<TQuery>, undefined>] extends [never] ? false : true
+type CertainCompare<TQuery> = [TQuery] extends [{ readonly compare: infer TCompare }]
+    ? [undefined] extends [TCompare]
+        ? false
+        : [TCompare] extends [never]
+          ? false
+          : true
+    : false
+type HasGroups<TQuery> = [KeysOf<TQuery, 'groupBy'>] extends [never] ? false : true
+type CertainGroups<TQuery> = [CertainKeysOf<TQuery, 'groupBy'>] extends [never] ? false : true
+
+/** The adapter that serves every selected Metric, or `never` when none does. */
+type OwnerOf<TAdapters, TMetric extends string> = [TMetric] extends [never]
+    ? never
+    : TAdapters extends unknown
+      ? [TMetric] extends [keyof MetricsOf<TAdapters>]
+          ? TAdapters
+          : never
+      : never
 
 type ScopeMetricKeys<TAdapters> = TAdapters extends unknown ? keyof MetricsOf<TAdapters> : never
 
@@ -253,15 +290,6 @@ export interface QueryTypeError<TMessage extends string> {
     readonly '~insight-error': TMessage
 }
 
-type CrossAdapterError =
-    QueryTypeError<'INSIGHT_Q2005: select Metrics that one adapter serves; query other adapters separately'>
-type UnknownMetricError = QueryTypeError<'INSIGHT_Q2002: unsupported Metric'>
-type TimestampError =
-    QueryTypeError<'INSIGHT_Q2001: timestamps need an explicit offset, such as Z or +09:00'>
-type FillMissingError = QueryTypeError<'INSIGHT_Q2006: fillMissing requires time.grain'>
-type FillMissingGroupError =
-    QueryTypeError<'INSIGHT_Q2001: fillMissing cannot be combined with groupBy'>
-
 /**
  * A timestamp literal must carry an offset, which a template literal type cannot require of a
  * `string`. A computed `string`, such as `toISOString()` returns, is validated when the query runs.
@@ -270,7 +298,7 @@ type TimestampCheck<TValue> = string extends TValue
     ? string
     : TValue extends Rfc3339Timestamp
       ? TValue
-      : TimestampError
+      : QueryTypeError<'INSIGHT_Q2001: timestamps need an explicit offset, such as Z or +09:00'>
 
 type RangeCheck<TRange> = TRange extends { readonly from: infer TFrom; readonly to: infer TTo }
     ? { readonly from: TimestampCheck<TFrom>; readonly to: TimestampCheck<TTo> }
@@ -278,12 +306,16 @@ type RangeCheck<TRange> = TRange extends { readonly from: infer TFrom; readonly 
 
 /** What the query's own values add to its adapter's query type. */
 type ValueChecks<TQuery> = {
-    readonly [K in Extract<keyof TQuery, 'compare' | 'time'>]: RangeCheck<TQuery[K]>
-} & (TQuery extends { readonly fillMissing: unknown }
+    readonly [K in Extract<keyof TQuery, 'compare' | 'time'>]?: RangeCheck<
+        Exclude<TQuery[K], undefined>
+    >
+} & (TQuery extends { readonly fillMissing: 0 | null }
     ? HasGrain<TQuery> extends false
-        ? { readonly fillMissing: FillMissingError }
+        ? { readonly fillMissing: QueryTypeError<'INSIGHT_Q2006: fillMissing requires time.grain'> }
         : HasGroups<TQuery> extends true
-          ? { readonly fillMissing: FillMissingGroupError }
+          ? {
+                readonly fillMissing: QueryTypeError<'INSIGHT_Q2001: fillMissing cannot be combined with groupBy'>
+            }
           : unknown
     : unknown)
 
@@ -292,8 +324,8 @@ type AdapterQuery<TAdapter, TQuery> = TAdapter extends unknown
     ? SingleAdapterQuery<
           MetricsOf<TAdapter>,
           DimensionsOf<TAdapter>,
-          { readonly [K in SelectKeys<TQuery>]: true },
-          { readonly [K in GroupKeys<TQuery>]: true }
+          { readonly [K in KeysOf<TQuery, 'select'>]: true },
+          { readonly [K in KeysOf<TQuery, 'groupBy'>]: true }
       > &
           ValueChecks<TQuery>
     : never
@@ -311,48 +343,94 @@ export type QueryConstraint<TAdapters> = ScopeQuery<TAdapters> | QueryShape
  * Checks a query against the one adapter that serves its selected Metrics, or reports the Metrics
  * no single adapter serves. The `TQuery` branch is where TypeScript infers the query from.
  */
-export type CheckedQuery<TAdapters, TQuery> = [OwnerOf<TAdapters, SelectKeys<TQuery>>] extends [
-    never,
-]
+export type CheckedQuery<TAdapters, TQuery> = [
+    OwnerOf<TAdapters, KeysOf<TQuery, 'select'>>,
+] extends [never]
     ? TQuery & {
-          readonly select: {
-              readonly [K in SelectKeys<TQuery>]: K extends ScopeMetricKeys<TAdapters>
-                  ? CrossAdapterError
-                  : UnknownMetricError
-          }
-      }
-    : AdapterQuery<OwnerOf<TAdapters, SelectKeys<TQuery>>, TQuery>
+          readonly select: [KeysOf<TQuery, 'select'>] extends [never]
+              ? QueryTypeError<'INSIGHT_Q2001: select must include at least one Metric'>
+              : {
+                    readonly [K in KeysOf<TQuery, 'select'>]: K extends ScopeMetricKeys<TAdapters>
+                        ? QueryTypeError<'INSIGHT_Q2005: select Metrics that one adapter serves; query other adapters separately'>
+                        : QueryTypeError<'INSIGHT_Q2002: unsupported Metric'>
+                }
+      } & ValueChecks<TQuery>
+    : AdapterQuery<OwnerOf<TAdapters, KeysOf<TQuery, 'select'>>, TQuery>
 
-type IncludedParts<TQuery> = [IncludeKeys<TQuery>] extends [never]
-    ? HasGroups<TQuery> extends true
-        ? 'aggregate' | 'rows'
-        : HasGrain<TQuery> extends true
-          ? 'aggregate' | 'rows'
-          : 'aggregate'
-    : IncludeKeys<TQuery>
+/** The default parts: `aggregate`, plus `rows` with `groupBy` keys `TGroups` or a grain. */
+type DefaultParts<TGroups, TGrain extends boolean> =
+    | 'aggregate'
+    | ([TGroups] extends [never] ? (TGrain extends true ? 'rows' : never) : 'rows')
 
-type MetricValuesOf<TMetrics, TKey extends string> = {
-    readonly [K in keyof Pick<TMetrics, TKey & keyof TMetrics>]: number | null
+/** The result parts a query may return. */
+type IncludedParts<TQuery> = [KeysOf<TQuery, 'include'>] extends [never]
+    ? DefaultParts<KeysOf<TQuery, 'groupBy'>, HasGrain<TQuery>>
+    : KeysOf<TQuery, 'include'>
+
+/** The result parts a query always returns. */
+type CertainParts<TQuery> = [KeysOf<TQuery, 'include'>] extends [never]
+    ? DefaultParts<CertainKeysOf<TQuery, 'groupBy'>, CertainGrain<TQuery>>
+    : CertainKeysOf<TQuery, 'include'>
+
+/** A result part: required when certain, optional when the query may omit it. */
+type Part<TName extends string, TQuery, TValue> =
+    TName extends CertainParts<TQuery>
+        ? TValue
+        : TName extends IncludedParts<TQuery>
+          ? Partial<TValue>
+          : {}
+
+/** Selected Metrics, required when always selected and optional when maybe selected. */
+type MetricValuesOf<TMetrics, TQuery> = {
+    readonly [K in keyof Pick<TMetrics, CertainKeysOf<TQuery, 'select'> & keyof TMetrics>]:
+        | number
+        | null
+} & {
+    readonly [
+        K in keyof Pick<
+            TMetrics,
+            Exclude<KeysOf<TQuery, 'select'>, CertainKeysOf<TQuery, 'select'>> & keyof TMetrics
+        >
+    ]?: number | null
 }
 
-type RowOf<TAdapter, TQuery, TDimensions = DimensionsOf<TAdapter>> = Prettify<
+/** Grouped dimensions, required when always grouped and optional when maybe grouped. */
+type DimensionValuesOf<TDimensions, TQuery> = {
+    readonly [
+        K in keyof Pick<TDimensions, CertainKeysOf<TQuery, 'groupBy'> & keyof TDimensions>
+    ]: DimensionValueOf<TDimensions[K]>
+} & {
+    readonly [
+        K in keyof Pick<
+            TDimensions,
+            Exclude<KeysOf<TQuery, 'groupBy'>, CertainKeysOf<TQuery, 'groupBy'>> & keyof TDimensions
+        >
+    ]?: DimensionValueOf<TDimensions[K]>
+}
+
+type RowOf<TAdapter, TQuery> = Prettify<
     {
-        readonly metrics: MetricValuesOf<MetricsOf<TAdapter>, SelectKeys<TQuery>>
-    } & (HasGroups<TQuery> extends true
+        readonly metrics: Prettify<MetricValuesOf<MetricsOf<TAdapter>, TQuery>>
+    } & (CertainGroups<TQuery> extends true
         ? {
-              readonly dimensions: {
-                  readonly [
-                      K in keyof Pick<TDimensions, GroupKeys<TQuery> & keyof TDimensions>
-                  ]: DimensionValueOf<TDimensions[K]>
-              }
+              readonly dimensions: Prettify<DimensionValuesOf<DimensionsOf<TAdapter>, TQuery>>
           }
-        : {}) &
-        (HasGrain<TQuery> extends true
+        : HasGroups<TQuery> extends true
+          ? {
+                readonly dimensions?: Prettify<DimensionValuesOf<DimensionsOf<TAdapter>, TQuery>>
+            }
+          : {}) &
+        (CertainGrain<TQuery> extends true
             ? {
                   /** The bucket start as a UTC RFC 3339 timestamp. */
                   readonly time: string
               }
-            : {})
+            : HasGrain<TQuery> extends true
+              ? {
+                    /** The bucket start as a UTC RFC 3339 timestamp. */
+                    readonly time?: string
+                }
+              : {})
 >
 
 /** The comparison period's aggregate and its change. `rate` is `delta / previous`. */
@@ -369,25 +447,25 @@ export interface QueryMeta extends MetricMeta {
     readonly queriedAt: string
 }
 
-type ResultOfAdapter<TAdapter, TQuery> = Prettify<
-    ('aggregate' extends IncludedParts<TQuery>
-        ? { readonly aggregate: MetricValuesOf<MetricsOf<TAdapter>, SelectKeys<TQuery>> }
-        : {}) &
-        ('rows' extends IncludedParts<TQuery>
-            ? { readonly rows: readonly RowOf<TAdapter, TQuery>[] }
-            : {}) &
-        (TQuery extends { readonly compare: CompareInput }
-            ? {
-                  readonly comparison: Comparison<
-                      MetricValuesOf<MetricsOf<TAdapter>, SelectKeys<TQuery>>
-                  >
-              }
-            : {}) & { readonly meta: QueryMeta }
+type ResultOfAdapter<
+    TAdapter,
+    TQuery,
+    TValues = Prettify<MetricValuesOf<MetricsOf<TAdapter>, TQuery>>,
+> = Prettify<
+    Part<'aggregate', TQuery, { readonly aggregate: TValues }> &
+        Part<'rows', TQuery, { readonly rows: readonly RowOf<TAdapter, TQuery>[] }> &
+        (CertainCompare<TQuery> extends true
+            ? { readonly comparison: Comparison<TValues> }
+            : HasCompare<TQuery> extends true
+              ? { readonly comparison?: Comparison<TValues> }
+              : {}) & {
+            readonly meta: QueryMeta
+        }
 >
 
 /** The result of `query` for a query against a set of adapters. */
 export type QueryResult<TAdapters, TQuery> = ResultOfAdapter<
-    OwnerOf<TAdapters, SelectKeys<TQuery>>,
+    OwnerOf<TAdapters, KeysOf<TQuery, 'select'>>,
     TQuery
 >
 
@@ -408,15 +486,16 @@ export type QueryOutcome<TResult extends { readonly meta: QueryMeta }> =
       }
     | { readonly error: InsightError; readonly ok: false }
 
-type Resolved<TResult extends { readonly meta: QueryMeta }, TOptions> = TOptions extends {
-    readonly throw: infer TThrow
-}
-    ? [TThrow] extends [false]
-        ? QueryOutcome<TResult>
-        : [TThrow] extends [true]
-          ? TResult
-          : QueryOutcome<TResult> | TResult
-    : TResult
+/** `throw: false` resolves an outcome; `true`, `undefined`, or no option resolves the result. */
+type Resolved<TResult extends { readonly meta: QueryMeta }, TOptions> = TOptions extends unknown
+    ? 'throw' extends keyof TOptions
+        ? [TOptions['throw']] extends [false]
+            ? QueryOutcome<TResult>
+            : false extends TOptions['throw']
+              ? QueryOutcome<TResult> | TResult
+              : TResult
+        : TResult
+    : never
 
 /** The query methods of one Scope: `insight` itself, or `insight.scopes.<name>`. */
 export interface ScopeClient<TAdapters> {
@@ -491,6 +570,11 @@ export interface QueryErrorEvent extends Partial<QueryEvent> {
 /** One Provider execution. Concurrent identical queries share it. */
 export interface AdapterExecution {
     readonly adapter: string
+    /**
+     * The validated query the execution answers, as `beforeQuery` saw it, when the execution
+     * answers part of one, such as the comparison period of a query with `compare`.
+     */
+    readonly parentQuery?: NormalizedMetricQuery
     readonly provider: string
     readonly query: NormalizedMetricQuery
     readonly scope: string
@@ -512,11 +596,14 @@ export type AfterAdapterEvent = {
 } & ({ readonly error: unknown } | { readonly result: AdapterExecutionResult })
 
 /**
- * Observers of queries and Provider executions. Hooks run synchronously, their return values are
- * ignored, and an exception a hook throws fails the query. A query with `compare` is one query.
+ * Observers of queries and Provider executions. Hooks run synchronously and their return values
+ * are ignored. An exception `beforeQuery` or `beforeAdapter` throws fails the query; one thrown by
+ * a hook that observes a settled outcome (`afterAdapter`, `onWarning`, `afterQuery`, `onError`)
+ * never changes that outcome and is reported with `reportError`. A query with `compare` is one
+ * query.
  */
 export interface InsightHooks {
-    /** After a Provider execution settles. */
+    /** After a Provider execution settles, including one that `beforeAdapter` failed. */
     readonly afterAdapter?: (event: AfterAdapterEvent) => void
     /** After a query succeeds, before `query` resolves. */
     readonly afterQuery?: (event: AfterQueryEvent) => void
@@ -563,7 +650,7 @@ export interface PluginContext {
 }
 
 /** What a plugin's `setup` returns. */
-export interface PluginSetup<TController = unknown> {
+export interface PluginSetup<TController = undefined> {
     /** Exposed as `insight.<plugin name>`. */
     readonly controller?: TController
     /** Pure JSON that `insight.describe()` shows under `plugins.<plugin name>`. */
@@ -572,61 +659,61 @@ export interface PluginSetup<TController = unknown> {
 }
 
 /** A plugin for `createInsight({ plugins })`. Its controller is `insight.<name>`. */
-export interface InsightPlugin<TName extends string = string, TController = unknown> {
+export interface InsightPlugin<TName extends string = string, TController = undefined> {
     /** A lower-camel-case name, unique among the client's plugins. */
     readonly name: TName
     setup(context: PluginContext): PluginSetup<TController>
 }
 
-/** The options of `createInsight`: `providers` or `scopes`, plus plugins, hooks, and the clock. */
-export interface CreateInsightOptions<
+/** Any plugin, whatever its controller. */
+type AnyPlugin = InsightPlugin<string, unknown>
+
+/** The options every client takes beside its Providers or Scopes. */
+interface CreateInsightBaseOptions<TPlugins extends readonly AnyPlugin[]> {
+    /** Observers of every query. They run after the plugins' hooks. */
+    readonly hooks?: InsightHooks
+    /** The client clock. Every relative time and `queriedAt` reads it. */
+    readonly now?: () => Date
+    /** Plugins such as `historyPlugin`, `eventsPlugin`, and `otelPlugin`, set up in order. */
+    readonly plugins?: TPlugins
+}
+
+/**
+ * The options of `createInsight`: `providers` for a client with one Scope, or named `scopes`, plus
+ * plugins, hooks, and the clock.
+ */
+export type CreateInsightOptions<
     TProviders extends readonly ProviderDefinition[] = readonly ProviderDefinition[],
     TScopes extends ScopeDefinitions = ScopeDefinitions,
-    TPlugins extends readonly InsightPlugin[] = readonly InsightPlugin[],
-> {
-    /** Observers of every query. They run after the plugins' hooks. */
-    hooks?: InsightHooks
-    /** The client clock. Every relative time and `queriedAt` reads it. */
-    now?: () => Date
-    /** Plugins such as `historyPlugin`, `eventsPlugin`, and `otelPlugin`, set up in order. */
-    plugins?: TPlugins
-    /** The Providers of a client with one Scope, queried as `insight.query`. */
-    providers?: TProviders
-    /** Named Scopes, queried as `insight.scopes.<name>.query`. One Provider needs no array. */
-    scopes?: TScopes
-}
+    TPlugins extends readonly AnyPlugin[] = readonly AnyPlugin[],
+> = CreateInsightBaseOptions<TPlugins> &
+    (
+        | {
+              /** The Providers of a client with one Scope, queried as `insight.query`. */
+              readonly providers: TProviders
+              readonly scopes?: never
+          }
+        | {
+              readonly providers?: never
+              /** Named Scopes, queried as `insight.scopes.<name>.query`. One Provider needs no array. */
+              readonly scopes: TScopes
+          }
+    )
 
 /** Metric and dimension metadata of one adapter, from `insight.describe()`. */
 export interface AdapterDescription {
     readonly dimensions: Readonly<
         Record<
             string,
-            {
-                readonly description?: string
-                readonly nullable: boolean
-                readonly operators: readonly WhereOperator[]
-                readonly type: DimensionValueType
-            }
+            Readonly<
+                Pick<DimensionDefinition, 'description'> &
+                    Required<Pick<DimensionDefinition, 'nullable' | 'operators' | 'type'>>
+            >
         >
     >
     /** What History can capture for the adapter. */
-    readonly history?: {
-        readonly dimensions: readonly string[]
-        readonly grains: readonly HistoryGrain[]
-        readonly metrics: readonly string[]
-        readonly timezone: string
-    }
-    readonly metrics: Readonly<
-        Record<
-            string,
-            {
-                readonly aggregation?: MetricAggregation
-                readonly description?: string
-                readonly sortable?: boolean
-                readonly unit?: string
-            }
-        >
-    >
+    readonly history?: HistoryCapability
+    readonly metrics: Readonly<Record<string, Readonly<MetricDefinition>>>
     readonly provider: string
 }
 

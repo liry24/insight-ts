@@ -4,16 +4,15 @@ import {
     unsupported,
     type InsightError,
 } from '../../core/errors.ts'
-import type {
-    DimensionValue,
-    MetricAdapterOutput,
-    NormalizedMetricQuery,
-    QueryQuality,
-} from '../../core/schema.ts'
+import type { MetricAdapterOutput, NormalizedMetricQuery, QueryQuality } from '../../core/schema.ts'
 import { isRecord } from '../../core/shared.ts'
 import { parseTimestamp } from '../../core/time.ts'
-
-export type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>
+import {
+    checkToken,
+    malformed as providerMalformed,
+    upstreamMessage,
+    type Fetch,
+} from '../shared/http.ts'
 
 export interface CloudflareCredentials {
     /** The Cloudflare account id. It may be set later, such as from runtime config. */
@@ -24,58 +23,69 @@ export interface CloudflareCredentials {
     fetch?: Fetch
 }
 
+/** The credentials one request uses, read when it starts. */
+export interface Credentials {
+    accountId: string
+    apiToken: string
+    /** Requests batch only with requests that use the same account and token. */
+    key: string
+}
+
 const api = 'https://api.cloudflare.com/client/v4'
 export const graphqlEndpoint = `${api}/graphql`
 export const accountEndpoint = (accountId: string, path: string): string =>
     `${api}/accounts/${encodeURIComponent(accountId)}/${path}`
 
-/** Credentials are checked per request, so a missing secret fails the query, not the app. */
+/**
+ * Credentials are read per request, so a missing secret fails the query, not the app, and a
+ * changed secret applies to the next query.
+ */
 export const requireCredentials = (
     options: CloudflareCredentials,
     product: string,
-): { accountId: string; apiToken: string } => {
-    if (!options.accountId || !options.apiToken) {
+): Credentials => {
+    const { accountId, apiToken } = options
+    if (!accountId || !apiToken) {
         throw missingConfiguration(`Cloudflare ${product} credentials are missing`)
     }
-    return { accountId: options.accountId, apiToken: options.apiToken }
+    checkToken(apiToken, `Cloudflare ${product} API`)
+    return { accountId, apiToken, key: `${accountId}\0${tokenId(apiToken)}` }
+}
+
+/** A 64-bit FNV-1a digest that tells tokens apart without keeping them in batch keys. */
+const tokenId = (token: string): string => {
+    let low = 0x84222325
+    let high = 0xcbf29ce4
+    for (let index = 0; index < token.length; index += 1) {
+        low = (low ^ token.charCodeAt(index)) >>> 0
+        // Multiply by the prime 2^40 + 0x1b3 in 32-bit halves: `low << 40` adds `low << 8` to `high`.
+        const product = low * 0x1b3
+        high = (Math.imul(high, 0x1b3) + Math.floor(product / 0x1_0000_0000) + (low << 8)) >>> 0
+        low = product >>> 0
+    }
+    return `${high.toString(16)}${low.toString(16).padStart(8, '0')}`
 }
 
 /** `validate()` diagnostics: missing credentials are reported without I/O. */
 export const credentialDiagnostics = (
     options: CloudflareCredentials,
     product: string,
-): InsightError[] =>
-    options.accountId && options.apiToken
+): InsightError[] => {
+    const missing: string[] = []
+    if (!options.accountId) missing.push('accountId')
+    if (!options.apiToken) missing.push('apiToken')
+    return missing.length === 0
         ? []
-        : [
-              missingConfiguration(
-                  `Cloudflare ${product} needs ${[
-                      options.accountId ? '' : 'accountId',
-                      options.apiToken ? '' : 'apiToken',
-                  ]
-                      .filter(Boolean)
-                      .join(' and ')}`,
-              ),
-          ]
+        : [missingConfiguration(`Cloudflare ${product} needs ${missing.join(' and ')}`)]
+}
 
 export const malformed = (message: string): ProviderError =>
-    new ProviderError('cloudflare', message, { status: 502 })
+    providerMalformed('cloudflare', message)
 
 export interface GraphQLErrorShape {
     code?: number | string
-    extensions?: { code?: number | string }
     message?: string
     path?: readonly (number | string)[]
-}
-
-export const readJson = async (response: Response, product: string): Promise<unknown> => {
-    try {
-        return await response.json()
-    } catch {
-        throw new ProviderError('cloudflare', `${product} returned invalid JSON`, {
-            status: response.status,
-        })
-    }
 }
 
 export const apiError = (
@@ -90,32 +100,27 @@ export const apiError = (
         first?.message ??
         (typeof response?.message === 'string' ? response.message : undefined) ??
         `${fallback} (${status})`
-    const providerCode = first?.extensions?.code ?? first?.code
-    return new ProviderError('cloudflare', message, {
-        ...(providerCode === undefined ? {} : { providerCode }),
-        status,
-    })
+    const options: ConstructorParameters<typeof ProviderError>[2] = { status }
+    if (first?.code !== undefined) options.providerCode = first.code
+    return new ProviderError('cloudflare', upstreamMessage(message), options)
 }
 
+const isCode = (value: unknown): value is number | string =>
+    typeof value === 'string' || typeof value === 'number'
+
+/** GraphQL `errors`. `code` prefers `extensions.code`. */
 export const graphqlErrors = (payload: unknown): GraphQLErrorShape[] => {
     const errors = isRecord(payload) ? payload.errors : undefined
     if (!Array.isArray(errors)) return []
     return errors.map((error) => {
-        const item = isRecord(error) ? error : undefined
-        const extensions = isRecord(item?.extensions) ? item.extensions : undefined
-        return {
-            ...(typeof item?.code === 'string' || typeof item?.code === 'number'
-                ? { code: item.code }
-                : {}),
-            ...(typeof item?.message === 'string' ? { message: item.message } : {}),
-            ...(Array.isArray(item?.path) &&
-            item.path.every((part) => typeof part === 'string' || typeof part === 'number')
-                ? { path: item.path }
-                : {}),
-            ...(typeof extensions?.code === 'string' || typeof extensions?.code === 'number'
-                ? { extensions: { code: extensions.code } }
-                : {}),
-        }
+        const shape: GraphQLErrorShape = {}
+        if (!isRecord(error)) return shape
+        const code = isRecord(error.extensions) ? error.extensions.code : undefined
+        if (isCode(code)) shape.code = code
+        else if (isCode(error.code)) shape.code = error.code
+        if (typeof error.message === 'string') shape.message = upstreamMessage(error.message)
+        if (Array.isArray(error.path) && error.path.every(isCode)) shape.path = error.path
+        return shape
     })
 }
 
@@ -123,13 +128,10 @@ export const graphqlErrors = (payload: unknown): GraphQLErrorShape[] => {
 export const partialError = (
     product: string,
     error: GraphQLErrorShape,
-): { code: 'INSIGHT_W6007'; message: string } => {
-    const code = error.extensions?.code ?? error.code
-    return {
-        code: 'INSIGHT_W6007',
-        message: `Cloudflare ${product} error${code === undefined ? '' : ` (${code})`}: ${error.message ?? 'no message'}`,
-    }
-}
+): { code: 'INSIGHT_W6007'; message: string } => ({
+    code: 'INSIGHT_W6007',
+    message: `Cloudflare ${product} error${error.code === undefined ? '' : ` (${error.code})`}: ${error.message ?? 'no message'}`,
+})
 
 export const number = (value: unknown): number | null => {
     if (typeof value === 'number' && Number.isFinite(value)) return value
@@ -146,13 +148,8 @@ export const text = (value: unknown): string => {
     return ''
 }
 
-export const dimensionValue = (value: unknown): DimensionValue =>
-    typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
-        ? value
-        : null
-
 /** Cloudflare returns `YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS`, or RFC 3339 times, all in UTC. */
-export const utcTimestamp = (value: unknown): string => {
+export const utcTime = (value: unknown): number => {
     const raw = text(value)
     const candidate = /^\d{4}-\d{2}-\d{2}$/.test(raw)
         ? `${raw}T00:00:00Z`
@@ -160,31 +157,32 @@ export const utcTimestamp = (value: unknown): string => {
           ? `${raw.replace(' ', 'T')}Z`
           : raw
     const time = parseTimestamp(candidate)
-    if (time === undefined) throw malformed(`Cloudflare returned an invalid time: ${raw}`)
-    return new Date(time).toISOString()
+    if (time === undefined)
+        throw malformed(`Cloudflare returned an invalid time: ${raw.slice(0, 64)}`)
+    return time
 }
 
-/** Sampled results are estimates and carry an `INSIGHT_W6001` warning. */
-export const sampledQuality = (interval: number): QueryQuality =>
-    interval > 1
-        ? {
-              approximate: true,
-              sampled: true,
-              sampleRate: 1 / interval,
-              warnings: [
-                  {
-                      code: 'INSIGHT_W6001',
-                      message: `Cloudflare sampled one in ${Math.round(interval)} events; values are estimates`,
-                  },
-              ],
-          }
-        : {}
+export const utcTimestamp = (value: unknown): string => new Date(utcTime(value)).toISOString()
 
-/** Merge `sampledQuality` with other quality flags, keeping every warning. */
-export const withSampling = (interval: number, quality: QueryQuality): QueryQuality => {
-    const sampled = sampledQuality(interval)
-    const warnings = [...(sampled.warnings ?? []), ...(quality.warnings ?? [])]
-    return { ...sampled, ...quality, ...(warnings.length > 0 ? { warnings } : {}) }
+/**
+ * Add sampling to quality: sampled results are estimates and carry an `INSIGHT_W6001` warning
+ * before any other warning.
+ */
+export const withSampling = (interval: number, quality: QueryQuality = {}): QueryQuality => {
+    if (interval <= 1) return quality
+    return {
+        ...quality,
+        approximate: true,
+        sampled: true,
+        sampleRate: 1 / interval,
+        warnings: [
+            {
+                code: 'INSIGHT_W6001',
+                message: `Cloudflare sampled one in ${Math.round(interval)} events; values are estimates`,
+            },
+            ...(quality.warnings ?? []),
+        ],
+    }
 }
 
 /** The native grouping of a rows request: `time` first when the query has a grain. */
@@ -196,16 +194,16 @@ export const rowDimensions = (query: NormalizedMetricQuery): readonly string[] =
 export const reportMeta = (
     query: NormalizedMetricQuery,
     quality: QueryQuality,
-): Pick<MetricAdapterOutput, 'meta' | 'quality'> => ({
-    meta: {
-        temporal: {
-            bucketTimezone: query.timezone,
-            ...(query.include.rows && query.grain !== undefined ? { grain: query.grain } : {}),
-            sourceTimezone: 'UTC',
-        },
-    },
-    ...(Object.keys(quality).length > 0 ? { quality } : {}),
-})
+): Pick<MetricAdapterOutput, 'meta' | 'quality'> => {
+    const temporal: NonNullable<NonNullable<MetricAdapterOutput['meta']>['temporal']> = {
+        bucketTimezone: query.timezone,
+        sourceTimezone: 'UTC',
+    }
+    if (query.include.rows && query.grain !== undefined) temporal.grain = query.grain
+    const output: Pick<MetricAdapterOutput, 'meta' | 'quality'> = { meta: { temporal } }
+    if (Object.keys(quality).length > 0) output.quality = quality
+    return output
+}
 
 export const requireUtc = (query: NormalizedMetricQuery, product: string): void => {
     if (query.timezone !== 'UTC')
@@ -264,27 +262,24 @@ export const createBatcher = <TInput extends BatchInput, TOutput>(
     }
 
     const run = async (entries: BatchEntry<TInput, TOutput>[]) => {
-        if (entries.length === 1) {
-            const entry = entries[0]!
-            try {
-                const results = await execute([entry.input], entry.signal)
-                settle(entry, results[0]!)
-            } catch (reason) {
-                settle(entry, { reason, status: 'rejected' })
+        // One caller passes its own signal; a batch aborts when all of its callers have.
+        let signal = entries[0]!.signal
+        if (entries.length > 1) {
+            const group: BatchGroup<TInput, TOutput> = {
+                controller: new AbortController(),
+                entries: new Set(entries),
             }
-            return
+            for (const entry of entries) entry.group = group
+            signal = group.controller.signal
         }
-        const group: BatchGroup<TInput, TOutput> = {
-            controller: new AbortController(),
-            entries: new Set(entries),
-        }
-        for (const entry of entries) entry.group = group
         try {
             const results = await execute(
                 entries.map(({ input }) => input),
-                group.controller.signal,
+                signal,
             )
-            for (const [index, entry] of entries.entries()) settle(entry, results[index]!)
+            for (let index = 0; index < entries.length; index += 1) {
+                settle(entries[index]!, results[index]!)
+            }
         } catch (reason) {
             for (const entry of entries) settle(entry, { reason, status: 'rejected' })
         }
@@ -295,9 +290,9 @@ export const createBatcher = <TInput extends BatchInput, TOutput>(
         const groups = new Map<string, BatchEntry<TInput, TOutput>[]>()
         for (const entry of queue) {
             if (!entry.active) continue
-            const entries = groups.get(entry.input.batchKey) ?? []
-            entries.push(entry)
-            groups.set(entry.input.batchKey, entries)
+            const entries = groups.get(entry.input.batchKey)
+            if (entries) entries.push(entry)
+            else groups.set(entry.input.batchKey, [entry])
         }
         queue = []
         for (const entries of groups.values()) {
@@ -308,7 +303,7 @@ export const createBatcher = <TInput extends BatchInput, TOutput>(
     }
 
     return (input, signal) => {
-        signal?.throwIfAborted()
+        if (signal?.aborted) return Promise.reject(signal.reason)
         return new Promise((resolve, reject) => {
             const entry: BatchEntry<TInput, TOutput> = {
                 aborted: () => {
@@ -324,8 +319,8 @@ export const createBatcher = <TInput extends BatchInput, TOutput>(
                 input,
                 reject,
                 resolve,
-                ...(signal ? { signal } : {}),
             }
+            if (signal) entry.signal = signal
             queue.push(entry)
             signal?.addEventListener('abort', entry.aborted, { once: true })
             if (!flushQueued) {

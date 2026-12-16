@@ -3,24 +3,32 @@ import type { Awaitable } from '../core/schema.ts'
 /** A flat property value. Nested objects and arrays are rejected so destinations can index them. */
 export type EventValue = boolean | number | string | null
 
-/** A validated event, as destinations receive it. */
+/** A validated event, as destinations receive it. Events and their properties are frozen. */
 export interface Event {
     /** The trace that tracked the event, when `traceContext` found one. */
-    context?: { spanId?: string; traceId?: string }
+    readonly context?: { readonly spanId: string; readonly traceId: string }
     /** A random UUID. */
-    id: string
-    name: string
+    readonly id: string
+    readonly name: string
     /** `client` for events relayed from the browser, `server` for `insight.events.track`. */
-    origin: 'client' | 'server'
-    properties: Readonly<Record<string, EventValue>>
-    /** When the event was tracked, from the client clock. */
-    timestamp: string
+    readonly origin: 'client' | 'server'
+    readonly properties: Readonly<Record<string, EventValue>>
+    /**
+     * When the server accepted the event, from `createInsight({ now })`. Relayed browser events
+     * carry the time the relay received them, not the browser's clock.
+     */
+    readonly timestamp: string
 }
 
 /** Where `eventsPlugin` delivers events, such as `cloudflareAnalyticsEngineEvents({ binding })`. */
 export interface EventDestination {
     /** Deliver one event. Throw a retryable `ProviderError` to have it retried once. */
     readonly track: (event: Event) => Awaitable<void>
+    /**
+     * Deliver a relayed browser batch in one call. Without it, each event goes to `track`. Throw a
+     * retryable `ProviderError` to have the whole batch retried once.
+     */
+    readonly trackBatch?: (events: readonly Event[]) => Awaitable<void>
 }
 
 /**
@@ -32,7 +40,7 @@ export interface StandardSchemaV1<Input = unknown, Output = Input> {
         readonly types?: { readonly input: Input; readonly output: Output } | undefined
         readonly validate: (
             value: unknown,
-        ) => StandardSchemaResult<Output> | Promise<StandardSchemaResult<Output>>
+        ) => StandardSchemaResult<Output> | PromiseLike<StandardSchemaResult<Output>>
         readonly vendor: string
         readonly version: 1
     }
@@ -75,7 +83,7 @@ export type TrackArguments<
 export interface EventsController<TEvents extends EventDefinitions = EventDefinitions> {
     /**
      * Validate an event and deliver it to every destination. It rejects with `INSIGHT_E3001` when
-     * the event is unknown or its properties are invalid, and with the first destination failure.
+     * the event is unknown or its properties are invalid, and with the destination failure (or an AggregateError when multiple destinations fail).
      */
     track<TName extends Extract<keyof TEvents, string>>(
         name: TName,

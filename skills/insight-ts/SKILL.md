@@ -58,14 +58,15 @@ const result = await insight.query({
 | tracing                | `otelPlugin()` from `insight-ts/opentelemetry`                            | spans are automatic                                |
 
 - Event schemas are Standard Schemas (Valibot, Zod, ArkType) or `true` for no properties. In browser code, `import type` the schemas and type the client with `EventInputs<typeof events>`.
+- `relayEvents(request, insight.events, { onError })` answers `400` for invalid events and `503` when a destination fails, passing the failure to `onError`. The browser client never throws from `track()`; call `dispose()` when a client is discarded, such as in tests.
 - Write Cloudflare Analytics Engine events with the `cloudflareAnalyticsEngineEvents({ binding })` destination; read them with the `cloudflareAnalyticsEngine({ dataset })` Provider.
-- Observe all queries with `createInsight({ hooks: { afterQuery, onWarning, onError } })`. Hooks are synchronous observers.
+- Observe all queries with `createInsight({ hooks: { afterQuery, onWarning, onError } })`. Hooks are synchronous observers; a hook that throws is reported with `reportError` and never fails the query.
 
 ## Nuxt
 
 - Add `modules: ['insight-ts/nuxt']` and create `server/insight.config.ts` exporting `defineInsightConfig(() => options)`. Read secrets with `useRuntimeConfig()` inside the factory.
 - Server code calls the auto-imported `useInsight()`; Vue code calls `useInsightBrowser()`, which needs `eventsPlugin` in the config.
-- History: set `insight: { history: { grains: ['day'], sync: { cron: '0 3 * * *' } } }` and mount `insight` storage (`nitro.storage.insight`, or `nitro.kv.insight` on Nitro 3).
+- History: set `insight: { history: { grains: ['day'], sync: { cron: '0 3 * * *' } } }` and mount `insight` storage: `nitro.storage.insight` on Nitro 2, and `nitro.kv.insight` on Nitro 3, which reads only that mount.
 - To cache results, use Nitro route rules such as `routeRules: { '/api/traffic': { swr: 300 } }`; Insight.ts has no query cache.
 
 ## Custom Providers

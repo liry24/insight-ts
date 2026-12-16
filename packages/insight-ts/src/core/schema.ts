@@ -1,5 +1,6 @@
 import type { InsightWarningCode } from '../diagnostics/catalog.ts'
 import type { InsightError } from './errors.ts'
+import type { WhereOperator as Operator } from './operators.ts'
 import type { TimeRange } from './time.ts'
 
 export type Awaitable<T> = Promise<T> | T
@@ -39,20 +40,7 @@ export interface MetricDefinition {
 export type MetricDefinitions = Readonly<Record<string, MetricDefinition>>
 
 /** A filter operator in `where`. */
-export type WhereOperator =
-    | 'eq'
-    | 'ne'
-    | 'gt'
-    | 'gte'
-    | 'lt'
-    | 'lte'
-    | 'in'
-    | 'notIn'
-    | 'contains'
-    | 'notContains'
-    | 'matches'
-    | 'isNull'
-    | 'isNotNull'
+export type WhereOperator = Operator
 
 /** One dimension of `defineMetricAdapter({ dimensions })`. A bare type such as `'string'` also works. */
 export interface DimensionDefinition<

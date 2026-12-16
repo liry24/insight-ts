@@ -397,3 +397,187 @@ describe('Provider normalization', () => {
         }).run()
     })
 })
+
+const yearFrom = Date.parse('2025-01-01T00:00:00.000Z')
+const iso = (instant: number) => new Date(instant).toISOString()
+
+/** 25,000 distinct (country, device, page) groups in one day. */
+const wideRows = Array.from({ length: 25_000 }, (_, index) => ({
+    dimensions: {
+        country: `c${index % 10}`,
+        device: `d${Math.floor(index / 10) % 5}`,
+        page: `/p${Math.floor(index / 50)}`,
+    },
+    metrics: { requests: index + 1 },
+    time: '2025-12-01T00:00:00.000Z',
+}))
+const wideHistory = createInsight({
+    now,
+    plugins: [historyPlugin({ grains: ['day'], storage: mapStorage() })],
+    providers: [
+        defineProvider({
+            adapters: {
+                pages: defineMetricAdapter({
+                    dimensions: { country: 'string', device: 'string', page: 'string' },
+                    execute: () => ({ rows: wideRows }),
+                    history: {
+                        dimensions: ['country', 'device', 'page'],
+                        grains: ['day'],
+                        metrics: ['requests'],
+                    },
+                    metrics: { requests: { aggregation: 'sum' } },
+                }),
+            },
+            id: 'app',
+        }),
+    ],
+})
+const wideDay = { from: '2025-12-01T00:00:00.000Z', to: '2025-12-02T00:00:00.000Z' }
+
+/** One value every 24 hours of a range; `fillMissing` creates the other 23 buckets of each day. */
+const sparseRows = new Map<string, { metrics: { requests: number }; time: string }[]>()
+const sparseInsight = createInsight({
+    now,
+    providers: [
+        defineProvider({
+            adapters: {
+                sparse: defineMetricAdapter({
+                    execute(query) {
+                        let rows = sparseRows.get(query.time.from)
+                        if (!rows) {
+                            const from = Date.parse(query.time.from)
+                            rows = Array.from({ length: 365 }, (_, index) => ({
+                                metrics: { requests: index },
+                                time: iso(from + index * 86_400_000),
+                            }))
+                            sparseRows.set(query.time.from, rows)
+                        }
+                        return { rows }
+                    },
+                    metrics: { requests: { aggregation: 'sum' } },
+                }),
+            },
+            id: 'app',
+        }),
+    ],
+})
+const yearOfHours = (timezone: string, from: string) =>
+    ({
+        fillMissing: 0,
+        include: { rows: true },
+        select: { requests: true },
+        time: { from, grain: 'hour', to: iso(Date.parse(from) + 8760 * 3_600_000) },
+        timezone,
+    }) as const
+
+const largeRows = Array.from({ length: 10_000 }, (_, index) => ({
+    metrics: { requests: index },
+    time: iso(yearFrom + index * 60_000),
+}))
+const largeInsight = createInsight({
+    now,
+    providers: [
+        defineProvider({
+            adapters: {
+                large: defineMetricAdapter({
+                    execute: () => ({ aggregate: { requests: 1 }, rows: largeRows }),
+                    metrics: { requests: { aggregation: 'sum' } },
+                }),
+            },
+            id: 'app',
+        }),
+    ],
+})
+const largeQuery = {
+    include: { aggregate: true, rows: true },
+    select: { requests: true },
+    time: { from: iso(yearFrom), grain: 'minute', to: iso(yearFrom + 10_000 * 60_000) },
+} as const
+
+/** Storage that serializes every document, as remote drivers do, and answers asynchronously. */
+const jsonStorage = () => {
+    const items = new Map<string, string>()
+    return {
+        getItem: async (key: string): Promise<unknown> => {
+            const value = items.get(key)
+            const parsed: unknown = value === undefined ? null : JSON.parse(value)
+            return parsed
+        },
+        removeItem: async (key: string) => {
+            items.delete(key)
+        },
+        setItem: async (key: string, value: unknown) => {
+            items.set(key, JSON.stringify(value))
+        },
+    }
+}
+const hourlySource = defineMetricAdapter({
+    execute(query) {
+        const rows = []
+        for (let at = Date.parse(query.time.from); at < Date.parse(query.time.to);) {
+            rows.push({ metrics: { requests: 1 }, time: iso(at) })
+            at += 3_600_000
+        }
+        return { rows }
+    },
+    history: { grains: ['hour'], metrics: ['requests'] },
+    metrics: { requests: { aggregation: 'sum' } },
+})
+
+describe('Scale', () => {
+    beforeAll(async () => {
+        await wideHistory.history.sync({ range: wideDay })
+    })
+
+    test('restore 25,000 rows of three dimensions from History', async ({ bench }) => {
+        await bench('execute', async () => {
+            await wideHistory.query({
+                groupBy: { country: true, device: true, page: true },
+                select: { requests: true },
+                source: 'history',
+                time: wideDay,
+            })
+        }).run()
+    })
+
+    for (const [timezone, from] of [
+        ['Asia/Tokyo', '2024-12-31T15:00:00.000Z'],
+        ['America/Los_Angeles', '2025-01-01T08:00:00.000Z'],
+    ] as const) {
+        test(`fill 8,760 hours in ${timezone}`, async ({ bench }) => {
+            await bench('execute', async () => {
+                await sparseInsight.query(yearOfHours(timezone, from))
+            }).run()
+        })
+    }
+
+    test('share one 10,000-row execution among concurrent queries', async ({ bench }) => {
+        await bench('execute', async () => {
+            await Promise.all([
+                largeInsight.query(largeQuery),
+                largeInsight.query(largeQuery),
+                largeInsight.query(largeQuery),
+            ])
+        }).run()
+    })
+
+    for (const days of [90, 365]) {
+        test(`sync, answer, and expire ${days} partitions in JSON storage`, async ({ bench }) => {
+            const span = { from: iso(yearFrom), to: iso(yearFrom + days * 86_400_000) }
+            await bench('execute', async () => {
+                const insight = createInsight({
+                    now,
+                    plugins: [historyPlugin({ grains: ['hour'], storage: jsonStorage() })],
+                    providers: [defineProvider({ adapters: { hourly: hourlySource }, id: 'app' })],
+                })
+                await insight.history.sync({ range: span })
+                await insight.query({
+                    select: { requests: true },
+                    source: 'history',
+                    time: { ...span, grain: 'day' },
+                })
+                await insight.history.expire({ before: span.to })
+            }).run()
+        })
+    }
+})
