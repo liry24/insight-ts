@@ -72,6 +72,8 @@
         "prepack": "bun run build",
         "test": "vitest run",
         "test:live": "INSIGHT_LIVE=1 vitest run live",
+        "test:oracle-gaps": "node ../../node_modules/@tanstack/oracles/oracle-gaps/index.mjs --package . --config vitest.oracle.config.ts",
+        "test:oracles": "vitest run --config vitest.oracle.config.ts",
         "typecheck": "tsc -p tsconfig.src.json --noEmit && tsc --noEmit",
         "typecheck:dist": "tsc -p tsconfig.dist.json --noEmit"
     },
@@ -79,16 +81,18 @@
         "nostics": "^1.4.0"
     },
     "devDependencies": {
-        "@arethetypeswrong/cli": "^0.18.5",
-        "@opentelemetry/api": "^1.9.1",
+        "@arethetypeswrong/cli": "^0.18.6",
+        "@opentelemetry/api": "^1.10.0",
+        "@tanstack/oracles": "^0.0.7",
         "@types/bun": "^1.4.5",
+        "fast-check": "^4.11.0",
         "nuxt": "^4.7.1",
         "publint": "^0.3.25",
-        "tsdown": "^0.23.8",
+        "tsdown": "^0.23.10",
         "typescript": "6.0.3",
         "unstorage": "^1.17.6",
         "valibot": "^1.6.0",
-        "vite": "^8.4.1",
+        "vite": "^8.4.4",
         "vitest": "^5.1.2"
     },
     "peerDependencies": {

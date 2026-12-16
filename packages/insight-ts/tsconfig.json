@@ -22,6 +22,7 @@
         "src/**/*.ts",
         "test/**/*.ts",
         "tsdown.config.ts",
-        "vitest.config.ts"
+        "vitest.config.ts",
+        "vitest.oracle.config.ts"
     ]
 }

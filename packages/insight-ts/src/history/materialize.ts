@@ -331,17 +331,19 @@ const firstByKey = (keys: readonly string[], limit: number | undefined): number[
         const order = keys.map((_, index) => index).toSorted(byKey)
         return limit === undefined ? order : order.slice(0, limit)
     }
-    // A max-heap of the `limit` smallest keys seen so far.
-    const heap: number[] = []
+    // A max-heap of the `limit` smallest keys seen so far, backed by a fixed typed array.
+    const heap = new Uint32Array(limit)
+    let size = 0
     const swap = (left: number, right: number) => {
         const value = heap[left]!
         heap[left] = heap[right]!
         heap[right] = value
     }
     for (let group = 0; group < keys.length; group += 1) {
-        if (heap.length < limit) {
-            heap.push(group)
-            let child = heap.length - 1
+        if (size < limit) {
+            heap[size] = group
+            let child = size
+            size += 1
             while (child > 0) {
                 const parent = (child - 1) >> 1
                 if (byKey(heap[parent]!, heap[child]!) >= 0) break
@@ -355,13 +357,13 @@ const firstByKey = (keys: readonly string[], limit: number | undefined): number[
                 const left = parent * 2 + 1
                 const right = left + 1
                 let largest = parent
-                if (left < heap.length && byKey(heap[left]!, heap[largest]!) > 0) largest = left
-                if (right < heap.length && byKey(heap[right]!, heap[largest]!) > 0) largest = right
+                if (left < size && byKey(heap[left]!, heap[largest]!) > 0) largest = left
+                if (right < size && byKey(heap[right]!, heap[largest]!) > 0) largest = right
                 if (largest === parent) break
                 swap(parent, largest)
                 parent = largest
             }
         }
     }
-    return heap.toSorted(byKey)
+    return Array.from(heap.subarray(0, size)).toSorted(byKey)
 }

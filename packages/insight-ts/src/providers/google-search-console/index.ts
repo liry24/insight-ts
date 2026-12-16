@@ -435,21 +435,22 @@ const send = async (
     accessToken: () => Promise<string>,
     signal: AbortSignal,
 ): Promise<unknown> => {
-    for (let attempt = 0; ; attempt += 1) {
+    const attempt = async () => {
         signal.throwIfAborted()
-        // oxlint-disable-next-line no-await-in-loop
-        const token = await accessToken()
-        // oxlint-disable-next-line no-await-in-loop
-        const { payload, response } = await postRequest(fetcher, url, {
+        return postRequest(fetcher, url, {
             body,
             product,
             provider,
             signal,
-            token,
+            token: await accessToken(),
         })
-        if (response.ok) return payload
-        if (response.status !== 401 || attempt > 0) throw apiError(payload, response.status)
     }
+    let result = await attempt()
+    if (!result.response.ok && result.response.status === 401) {
+        result = await attempt()
+    }
+    if (result.response.ok) return result.payload
+    throw apiError(result.payload, result.response.status)
 }
 
 const metricValues = (

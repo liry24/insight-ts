@@ -41,7 +41,7 @@ Code that exists solely for an upstream bug, gap, or transition; delete each ent
 
 - **Files:** `packages/insight-ts/scripts/test-consumers.ts` (`nuxt-nitro3`).
 - **Reason:** Nitro 3 is published only as release candidates, so the consumer test pins
-  `nitro@3.0.261103-rc` with `@nuxt/nitro-v3-server`.
+  `nitro@3.0.261211-rc` with `@nuxt/nitro-v3-server`.
 - **Remove when:** Nitro 3.0.0 is released; then pin the stable version.
 
 ## Bencher report format

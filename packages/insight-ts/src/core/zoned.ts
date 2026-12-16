@@ -154,7 +154,7 @@ export const zonedTime = (wall: WallTime, timeZone: string, hint?: number): numb
     const earlierOffset = offsetAt(instant - maximumShift, timeZone)
     if (earlierOffset > offset) {
         const earlier = desired - earlierOffset
-        if (earlier < instant && offsetAt(earlier, timeZone) === earlierOffset) return earlier
+        if (offsetAt(earlier, timeZone) === earlierOffset) return earlier
     }
     return instant
 }

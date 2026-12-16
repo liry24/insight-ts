@@ -203,8 +203,8 @@ export const createBrowserInsight = <Events extends object = InsightEventMap>(
         })
 
     const deliver = async (body: string): Promise<{ error?: unknown; retries: number }> => {
-        for (let retries = 0; ; retries += 1) {
-            let error: unknown
+        let error: unknown
+        for (let retries = 0; retries <= maxRetries; retries += 1) {
             let retryable = true
             try {
                 // Delivery retries are intentionally serialized.
@@ -218,12 +218,13 @@ export const createBrowserInsight = <Events extends object = InsightEventMap>(
             } catch (caught) {
                 error = caught ?? new Error('Insight relay delivery failed')
             }
-            if (!retryable || retries >= maxRetries) return { error, retries }
+            if (!retryable || retries === maxRetries) return { error, retries }
             // Jitter keeps clients that failed together from retrying together.
             const backoff = Math.min(retryDelayMs * 2 ** retries, 30_000) * (0.5 + Math.random())
             // oxlint-disable-next-line no-await-in-loop
             await delay(backoff)
         }
+        return { error, retries: maxRetries }
     }
 
     const flush = (): Promise<void> => {

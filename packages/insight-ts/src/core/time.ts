@@ -17,6 +17,7 @@ export const weekMs = 604_800_000
 
 /** The earliest instant a timestamp can name: `0001-01-02T00:00:00.000Z`, always CE in every zone. */
 export const minimumTime = -62_135_510_400_000
+const minimumIso = '0001-01-02T00:00:00.000Z'
 /** The latest instant a timestamp can name: `9999-12-31T23:59:59.999Z`. */
 export const maximumTime = 253_402_300_799_999
 
@@ -119,7 +120,7 @@ export const parseTimestamp = (value: unknown): number | undefined => {
 }
 
 export const normalizeTimestamp = (value: unknown, name: string): string => {
-    if (typeof value === 'string' && isNormalizedUtcIso(value)) return value
+    if (typeof value === 'string' && isNormalizedUtcIso(value) && value >= minimumIso) return value
     const time = parseTimestamp(value)
     if (time === undefined || time < minimumTime || time > maximumTime) {
         throw invalidQuery(`${name} must be an RFC 3339 timestamp with an offset`)
