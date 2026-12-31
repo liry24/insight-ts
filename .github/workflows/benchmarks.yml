@@ -53,7 +53,7 @@ jobs:
                               sd: .latency.sd, rme: .latency.rme}]}]}]
                     } else error("Benchmarks failed or produced no measurements") end
                   ' packages/insight-ts/benchmark-results.json > "$RUNNER_TEMP/bencher-results.json"
-            - uses: bencherdev/bencher@8d75325c3bc59403a2186a056b472c4f49d42838 # v0.6.12
+            - uses: bencherdev/bencher@b3564a105cc070289444e43ff89d9f2350bdcfa8 # v0.6.24
             - name: Report benchmark results
               env:
                   BENCHER_API_KEY: ${{ secrets.BENCHER_API_KEY }}
